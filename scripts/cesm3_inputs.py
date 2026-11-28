@@ -1,5 +1,6 @@
 """Inventory and stage input data for a configured CESM case."""
 
+from collections import deque
 import contextlib
 import fcntl
 import hashlib
@@ -11,6 +12,8 @@ import subprocess
 import tempfile
 from urllib.parse import quote
 import xml.etree.ElementTree as ET
+
+from cesm3_output import progress, report_command, stream_command
 
 
 class DeploymentError(Exception):
@@ -108,14 +111,19 @@ def input_problem(path, expected_hash, ncdump, env, receipt):
             source.read(1)
     except OSError as error:
         return str(error)
+    netcdf = path.suffix.lower() in {".nc", ".nc4", ".cdf"}
+    check_header = [ncdump, "-k", path]
     # A prior verification remains valid only for the same file and checksum.
     fingerprint = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
     if receipt and receipt["stat"] == fingerprint and receipt.get("expected_sha256") == expected_hash:
+        if netcdf:
+            report_command(check_header, skip_reason="input unchanged since its verified cache receipt")
         return receipt
     if expected_hash and digest(path) != expected_hash:
         return "SHA-256 mismatch"
-    if path.suffix.lower() in {".nc", ".nc4", ".cdf"}:
-        result = subprocess.run([ncdump, "-k", path], capture_output=True, text=True, env=env)
+    if netcdf:
+        report_command(check_header)
+        result = subprocess.run(check_header, capture_output=True, text=True, env=env)
         if result.returncode:
             return f"invalid NetCDF header ({result.stderr.strip()})"
     return {"stat": fingerprint, "expected_sha256": expected_hash}
@@ -130,6 +138,12 @@ def input_mirrors(source):
     ]
 
 
+def download_command(output, url):
+    return ["curl", "--fail", "--progress-bar", "--show-error", "--location", "--retry", "2",
+            "--connect-timeout", "20", "--speed-time", "90", "--speed-limit", "1024",
+            "--proto", "=https", "--proto-redir", "=https", "--output", output, url]
+
+
 def download_file(target, relative, mirrors, expected_hash, ncdump, env):
     target.parent.mkdir(parents=True, exist_ok=True)
     errors = []
@@ -137,14 +151,10 @@ def download_file(target, relative, mirrors, expected_hash, ncdump, env):
         temporary = Path(directory) / target.name
         for mirror in mirrors:
             url = f"{mirror}/{quote(relative.as_posix())}"
-            print(f"Fetching {url}", flush=True)
-            result = subprocess.run(
-                ["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "2",
-                 "--connect-timeout", "20", "--speed-time", "90", "--speed-limit", "1024",
-                 "--proto", "=https", "--proto-redir", "=https", "--output", temporary, url],
-                text=True, capture_output=True, env=env,
-            )
-            if not result.returncode:
+            command = download_command(temporary, url)
+            tail = deque(maxlen=4)
+            returncode = stream_command(command, env=env, tail=tail)
+            if not returncode:
                 verified = input_problem(temporary, expected_hash, ncdump, env, None)
                 if isinstance(verified, dict):
                     if target.exists():
@@ -152,10 +162,12 @@ def download_file(target, relative, mirrors, expected_hash, ncdump, env):
                     temporary.replace(target)
                     stat = target.stat()
                     verified["stat"] = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+                    progress(f"Staged and verified {target} ({stat.st_size:,} bytes)")
                     return verified
                 errors.append(f"{url}: {verified}")
             else:
-                errors.append(f"{url}: {result.stderr.strip()}")
+                errors.append(f"{url}: curl exited {returncode} ({''.join(tail).strip()})")
+            progress(f"Input transfer failed for {errors[-1]}")
             temporary.unlink(missing_ok=True)
     raise DeploymentError(f"Unable to fetch {relative}\n" + "\n".join(errors))
 
@@ -180,7 +192,12 @@ def stage_stock_inputs(paths, cache, source, checksums, ncdump, env, fetch):
                 blockers.append(f"{path}: {result}")
             else:
                 receipts[str(path)] = result
-        print(f"CESM inputs: {len(paths)} listed, {len(missing)} missing under {cache}", flush=True)
+        verified = len(paths) - len(missing) - len(blockers)
+        progress(f"Checked {len(paths)} CESM inputs under {cache} "
+                 f"({verified} verified in place, {len(missing)} missing, {len(blockers)} invalid)")
+        if verified and fetch:
+            report_command(download_command("<temporary-file>", "<CESM-input-URL>"),
+                           skip_reason=f"download command template for inputs already verified in place ({verified} reusable)")
         if blockers or (missing and not fetch):
             failures = blockers + [f"Missing {path}" for path, _, _ in missing]
             raise DeploymentError("Input staging is incomplete\n" + "\n".join(failures))

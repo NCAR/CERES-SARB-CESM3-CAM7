@@ -2,7 +2,7 @@
 """Prepare, build, and verify the pinned CESM3/CAM7 smoke case on AMI or K4."""
 
 import argparse
-from datetime import datetime, timezone
+from contextlib import ExitStack, nullcontext
 import hashlib
 import json
 import os
@@ -25,6 +25,7 @@ from cesm3_inputs import (
     DeploymentError, atomic_json, digest, locked, read_checksums, read_json,
     stage_stock_inputs, stock_inventory, verify_compute_inputs,
 )
+from cesm3_output import Tee, deployment_log, progress, report_command, stream_command, timestamp
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -46,19 +47,18 @@ NAMELISTS = {
 }
 
 
-def timestamp():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
 def run(command, *, cwd=None, env=None, log=None, capture=False, check=True):
     command = [str(arg) for arg in command]
-    if log is None:
-        return subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=capture, check=check)
-    with log.open("a") as file:
-        print(f"{timestamp()} {shlex.join(command)}", file=file, flush=True)
-        result = subprocess.run(command, cwd=cwd, env=env, text=True, stdout=file, stderr=subprocess.STDOUT)
+    if capture:
+        return subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True, check=check)
+    with (log.open("a", encoding="utf-8", errors="backslashreplace") if log is not None else nullcontext()) as file:
+        stream = Tee(sys.stderr, file) if file is not None else sys.stderr
+        returncode = stream_command(command, cwd=cwd, env=env, stream=stream)
+    result = subprocess.CompletedProcess(command, returncode)
     if result.returncode and check:
-        raise DeploymentError(f"Command exited {result.returncode}: {shlex.join(command)}\nSee {log}")
+        if log is not None:
+            raise DeploymentError(f"Command exited {result.returncode}: {shlex.join(command)}\nSee {log}")
+        result.check_returncode()
     return result
 
 
@@ -152,19 +152,25 @@ def prepare_environment(config, create, log):
     resolved = {}
     for kind in ("build", "tools"):
         prefix = Path(config[f"{kind}_prefix"])
-        if not (prefix / "conda-meta/history").is_file():
+        lockfile = CONFIG / "environments" / f"cesm3-{kind}-linux-64.lock"
+        command = [config["conda"], "create", "--verbose", "--yes", "--prefix", prefix, "--file", lockfile]
+        installed = (prefix / "conda-meta/history").is_file()
+        if not installed:
             if not create:
                 raise DeploymentError(f"Conda environment missing at {prefix}. Use --create-env or select a prepared prefix.")
             if prefix.exists() and (not prefix.is_dir() or any(prefix.iterdir())):
                 raise DeploymentError(f"The selected Conda prefix is occupied: {prefix}")
-            lockfile = CONFIG / "environments" / f"cesm3-{kind}-linux-64.lock"
-            run([config["conda"], "create", "--yes", "--prefix", prefix, "--file", lockfile], log=log)
+            run(command, log=log)
         packages = {}
         for path in (prefix / "conda-meta").glob("*.json"):
             record = read_json(path)
             packages[record["name"]] = [record[key] for key in ("version", "build", "channel")]
         if not packages:
             raise DeploymentError(f"No Conda package inventory at {prefix}")
+        if installed:
+            report_command(command, skip_reason=f"{kind} environment already installed with {len(packages)} packages")
+        else:
+            progress(f"Installed {kind} Conda environment at {prefix} with {len(packages)} packages")
         resolved[kind] = packages
     build_packages = resolved["build"]
     for package in ("esmf", "hdf5", "libnetcdf", "netcdf-fortran", "libpnetcdf", "parallelio"):
@@ -183,6 +189,7 @@ def prepare_environment(config, create, log):
     if output([build / "bin/nc-config", "--has-parallel4"], env=env) != "yes":
         raise DeploymentError("NetCDF-C is missing parallel HDF5 support")
     run([tools / "bin/perl", "-MXML::LibXML", "-e", "1"], env=env, log=log)
+    progress("Verified the GNU/Open MPI toolchain, parallel NetCDF support, and Perl XML tools")
     return resolved
 
 
@@ -260,36 +267,59 @@ def prepare_source(config, env, log):
     source = Path(config["source"])
     source.parent.mkdir(parents=True, exist_ok=True)
     with locked(source.parent / f".{source.name}.lock"):
-        if not source.exists():
-            run(["git", "clone", "--depth", "1", "--branch", CESM_TAG, CESM_URL, source], env=env, log=log)
+        clone = ["git", "clone", "--progress", "--depth", "1", "--branch", CESM_TAG, CESM_URL, source]
+        if source.exists():
+            report_command(clone, skip_reason="CESM checkout already present")
+        else:
+            run(clone, env=env, log=log)
         if not (source / ".git").exists():
             raise DeploymentError(f"Expected a dedicated CESM checkout at {source}")
         _, missing = scan_source(source, env, allow_clean_cam=True)
+        update = [source / "bin/git-fleximod", "update"]
         if missing:
-            print(f"Initializing CESM externals ({len(missing)} missing repositories)", flush=True)
-            run([source / "bin/git-fleximod", "update"], cwd=source, env=env, log=log)
+            progress(f"Initializing {len(missing)} missing CESM external repositories")
+            run(update, cwd=source, env=env, log=log)
             _, missing = scan_source(source, env, allow_clean_cam=True)
             if missing:
                 raise DeploymentError(f"CESM required externals still missing: {', '.join(missing)}")
+        else:
+            report_command(update, cwd=source, skip_reason="required CESM externals already initialized and pinned")
         cam = source / "components/cam"
-        if not git_dirty(cam, env):
-            patch = CONFIG / "patches" / CAM_PATCH
-            for options in (["--check"], []):
-                run(["git", "-C", cam, "apply", "--unidiff-zero", *options, patch], env=env, log=log)
+        patched = bool(git_dirty(cam, env))
+        patch = CONFIG / "patches" / CAM_PATCH
+        for options in (["--check"], []):
+            command = ["git", "-C", cam, "apply", "--unidiff-zero", *options, patch]
+            if patched:
+                report_command(command, skip_reason="CAM compatibility patch already applied and verified")
+            else:
+                run(command, env=env, log=log)
         revisions, _ = scan_source(source, env, allow_clean_cam=False)
+        progress(f"Verified CESM {CESM_TAG}, {len(revisions) - 1} external revisions, and the CAM compatibility patch")
 
     yaml_cpp = Path(config["yaml_cpp"])
     yaml_cpp.parent.mkdir(parents=True, exist_ok=True)
     with locked(yaml_cpp.parent / f".{yaml_cpp.name}.lock"):
-        if not yaml_cpp.exists():
-            run(["git", "init", yaml_cpp], env=env, log=log)
+        init = ["git", "init", yaml_cpp]
+        if yaml_cpp.exists():
+            report_command(init, skip_reason="yaml-cpp checkout already present")
+        else:
+            run(init, env=env, log=log)
         if not (yaml_cpp / ".git").exists():
             raise DeploymentError(f"Expected a dedicated yaml-cpp checkout at {yaml_cpp}")
-        if git(yaml_cpp, "rev-parse", "--verify", "HEAD", env=env, check=False).returncode:
-            run(["git", "-C", yaml_cpp, "fetch", "--depth", "1", YAML_CPP_URL, YAML_CPP_COMMIT], env=env, log=log)
-            run(["git", "-C", yaml_cpp, "checkout", "--detach", YAML_CPP_COMMIT], env=env, log=log)
+        commands = [
+            ["git", "-C", yaml_cpp, "fetch", "--progress", "--depth", "1", YAML_CPP_URL, YAML_CPP_COMMIT],
+            ["git", "-C", yaml_cpp, "checkout", "--detach", YAML_CPP_COMMIT],
+        ]
+        existing_head = git(yaml_cpp, "rev-parse", "--verify", "HEAD", env=env, check=False).returncode == 0
+        if not existing_head:
+            for command in commands:
+                run(command, env=env, log=log)
         if git_head(yaml_cpp, env) != YAML_CPP_COMMIT or git_dirty(yaml_cpp, env):
             raise DeploymentError(f"Expected a clean yaml-cpp checkout at {YAML_CPP_COMMIT}: {yaml_cpp}")
+        if existing_head:
+            for command in commands:
+                report_command(command, skip_reason="pinned yaml-cpp checkout already verified")
+        progress(f"Verified yaml-cpp {YAML_CPP_COMMIT} at {yaml_cpp}")
     revisions["yaml-cpp"] = YAML_CPP_COMMIT
     return revisions
 
@@ -344,7 +374,7 @@ def write_configuration(config):
     launcher.chmod(0o755)
     runtime = work / "runtime"
     runtime.mkdir(exist_ok=True)
-    for file in ("deploy_cesm3.py", "cesm3_batch.py", "cesm3_inputs.py"):
+    for file in ("deploy_cesm3.py", "cesm3_batch.py", "cesm3_inputs.py", "cesm3_output.py"):
         shutil.copy2(SCRIPTS / file, runtime / file)
 
 
@@ -360,28 +390,38 @@ def prepare_case(config, env, log):
     work = Path(config["directory"])
     case = work / "case"
     configured = work / "case-ready.json"
-    if not configured.exists():
+    source = Path(config["source"])
+    create = [source / "cime/scripts/create_newcase", "--case", case, "--compset", COMPSET, "--res", GRID,
+              "--machine", f"sarb-{config['machine']}", "--compiler", "gnu", "--mpilib", "openmpi",
+              "--extra-machines-dir", work / "machine", "--pecount", RANKS,
+              "--handle-preexisting-dirs", "u", "--run-unsupported"]
+    change = ("./xmlchange", f"EXEROOT={work / 'bld'},RUNDIR={work / 'preview'},"
+              f"NTASKS={RANKS},NTHRDS=1,STOP_OPTION=nsteps,STOP_N={STEPS},"
+              "RUN_TYPE=startup,CONTINUE_RUN=FALSE,GET_REFCASE=FALSE,REST_OPTION=never,RESUBMIT=0,DOUT_S=FALSE")
+    setup = ("./case.setup",)
+    preview = ("./preview_namelists",)
+    if configured.exists():
+        reason = "CIME case setup and namelist generation already recorded"
+        report_command(create, cwd=work, skip_reason=reason)
+        for command in (change, setup, preview):
+            report_command(command, cwd=case, skip_reason=reason)
+    else:
         if case.exists():
             # Preserve evidence from an interrupted case creation.
-            case.rename(work / f"case-incomplete-{time.time_ns()}")
-        source = Path(config["source"])
-        run([source / "cime/scripts/create_newcase", "--case", case, "--compset", COMPSET, "--res", GRID,
-             "--machine", f"sarb-{config['machine']}", "--compiler", "gnu", "--mpilib", "openmpi",
-             "--extra-machines-dir", work / "machine", "--pecount", RANKS,
-             "--handle-preexisting-dirs", "u", "--run-unsupported"], cwd=work, env=env, log=log)
-        case_cmd(config, "./xmlchange",
-                 f"EXEROOT={work / 'bld'},RUNDIR={work / 'preview'},"
-                 f"NTASKS={RANKS},NTHRDS=1,STOP_OPTION=nsteps,STOP_N={STEPS},"
-                 "RUN_TYPE=startup,CONTINUE_RUN=FALSE,GET_REFCASE=FALSE,REST_OPTION=never,RESUBMIT=0,DOUT_S=FALSE",
-                 env=env, log=log)
-        case_cmd(config, "./case.setup", env=env, log=log)
+            preserved = work / f"case-incomplete-{time.time_ns()}"
+            case.rename(preserved)
+            progress(f"Preserved the incomplete CIME case at {preserved}")
+        run(create, cwd=work, env=env, log=log)
+        case_cmd(config, *change, env=env, log=log)
+        case_cmd(config, *setup, env=env, log=log)
         for name, value in NAMELISTS.items():
             (case / name).write_text(value)
-        case_cmd(config, "./preview_namelists", env=env, log=log)
+        case_cmd(config, *preview, env=env, log=log)
         atomic_json(configured, {"configured": timestamp()})
     for name, value in NAMELISTS.items():
         if (case / name).read_text() != value:
             raise DeploymentError(f"Managed smoke namelist changed: {case / name}")
+    progress(f"Verified managed smoke namelists in {case}")
 
     # A list can contain CIME XML variables. Resolve those through the case rather
     # than using shell expansion, which would use unrelated login variables.
@@ -400,25 +440,35 @@ def prepare_case(config, env, log):
 
 def build_case(config, env, log):
     work = Path(config["directory"])
+    case = work / "case"
     prefix = Path(config["build_prefix"])
     receipt = work / "build.json"
     executable = work / "bld/cesm.exe"
     probe = work / "mpi-io-probe"
+    compile_probe = [prefix / "bin/mpicc", "-Wall", "-Wextra", CONFIG / "mpi_io_probe.c", "-o", probe,
+                     "-I" + str(prefix / "include"), "-L" + str(prefix / "lib"),
+                     "-Wl,-rpath," + str(prefix / "lib"), "-lnetcdf"]
+    compile_case = ("./case.build",)
+    check_links = ["ldd", executable]
     if receipt.is_file():
         verify_build(config)
-        print(f"Reusing verified build {executable}", flush=True)
+        reason = "CESM and MPI probe executables match their verified build receipt"
+        report_command(compile_probe, skip_reason=reason)
+        report_command(compile_case, cwd=case, skip_reason=reason)
+        report_command(check_links, skip_reason=reason)
         return
 
-    print(f"Building CAM7 in {work / 'bld'} (log: {log})", flush=True)
-    run([prefix / "bin/mpicc", "-Wall", "-Wextra", CONFIG / "mpi_io_probe.c", "-o", probe,
-         "-I" + str(prefix / "include"), "-L" + str(prefix / "lib"),
-         "-Wl,-rpath," + str(prefix / "lib"), "-lnetcdf"], env=env, log=log)
-    if case_value(config, "BUILD_COMPLETE", env) != "TRUE":
-        case_cmd(config, "./case.build", env=env, log=log)
-    status = (work / "case/CaseStatus").read_text()
+    progress(f"Preparing the CAM7 build in {work / 'bld'} (build log {log})")
+    run(compile_probe, env=env, log=log)
+    if case_value(config, "BUILD_COMPLETE", env) == "TRUE":
+        report_command(compile_case, cwd=case, skip_reason="CIME already marks the build complete")
+    else:
+        case_cmd(config, *compile_case, env=env, log=log)
+    status = (case / "CaseStatus").read_text()
     if not os.access(executable, os.X_OK) or "case.build success" not in status:
         raise DeploymentError(f"CIME did not record a successful build of {executable}")
-    links = run(["ldd", executable], env=env, capture=True)
+    report_command(check_links)
+    links = run(check_links, env=env, capture=True)
     (work / "cesm.ldd.txt").write_text(links.stdout + links.stderr)
     if "not found" in links.stdout + links.stderr:
         raise DeploymentError(f"Unresolved runtime libraries in {work / 'cesm.ldd.txt'}")
@@ -427,6 +477,7 @@ def build_case(config, env, log):
         if resolved and not Path(resolved.group(2)).resolve().is_relative_to(prefix):
             raise DeploymentError(f"{resolved.group(1)} is linked outside {prefix}: {resolved.group(2)}")
     atomic_json(receipt, {"built": timestamp(), "cesm_sha256": digest(executable), "probe_sha256": digest(probe)})
+    progress(f"Verified {executable}, the MPI probe, and runtime library links")
 
 
 def verify_build(config):
@@ -441,6 +492,7 @@ def prepare(args, config, build):
     root = Path(config["root"])
     root.mkdir(parents=True, exist_ok=True)
     log = root / "prepare.log"
+    progress(f"CESM input data cache at {config['inputdata']}")
     packages = prepare_environment(config, args.create_env, log)
     revisions = prepare_source(config, tool_environment(config), log)
     checksums = read_checksums(args.checksums)
@@ -453,6 +505,9 @@ def prepare(args, config, build):
         write_configuration(config)
         atomic_json(work / "provenance.json", provenance)
         atomic_json(record, config)
+        progress(f"Wrote deployment configuration at {work}")
+    else:
+        progress(f"Reusing deployment configuration at {work}")
     log = work / "build.log"
     env = tool_environment(config)
     cache = Path(config["inputdata"])
@@ -464,12 +519,16 @@ def prepare(args, config, build):
     # The generated inventory itself is independent of individual job attempts.
     # A running job uses its own snapshot, so refreshing this file is safe.
     atomic_json(work / "inputs.json", files)
-    if not (work / "attempts").exists():
-        case_cmd(config, "./check_input_data", env=env, log=log)
+    check_inputs = ("./check_input_data",)
+    if (work / "attempts").exists():
+        report_command(check_inputs, cwd=work / "case",
+                       skip_reason="attempt directory already exists and staged inputs passed verification")
+    else:
+        case_cmd(config, *check_inputs, env=env, log=log)
     if build:
         build_case(config, env, log)
     atomic_json(root / f"{config['machine']}-current.json", {"deployment": key})
-    print(f"Deployment {key}: {work}", flush=True)
+    progress(f"Deployment {key} at {work}")
 
 
 def latest_attempt(config):
@@ -494,6 +553,12 @@ def submit(config, retry):
     if prior is not None:
         current = status(config)
         if not (retry and current["state"] == "failed"):
+            reason = f"smoke attempt {prior.name} already recorded with state {current['state']}"
+            command = read_json(prior / "submission.json", {}).get("command")
+            if command:
+                report_command(command, cwd=prior, skip_reason=reason)
+            else:
+                progress(f"Skipped qsub ({reason})")
             return current
     number = int(prior.name) + 1 if prior else 1
     if number > 999:
@@ -514,8 +579,12 @@ def submit(config, retry):
     # Write the job identity before talking to the scheduler. A retry after an
     # interrupted qsub reconciles the saved identity rather than queuing twice.
     atomic_json(path, submission)
+    report_command(command, cwd=attempt)
     result = run(command, cwd=attempt, env=env, capture=True, check=False)
-    (attempt / "qsub.log").write_text(result.stdout + result.stderr)
+    diagnostics = result.stdout + result.stderr
+    (attempt / "qsub.log").write_text(diagnostics)
+    if diagnostics:
+        progress(diagnostics.rstrip("\n"))
     ids = [line.strip() for line in result.stdout.splitlines() if valid_job_id(config["site"], line.strip())]
     if len(ids) == 1:
         submission["job_id"] = ids[0]
@@ -535,7 +604,9 @@ def worker(attempt):
     atomic_json(receipt, result)
     try:
         verify_build(config)
-        verify_compute_inputs(read_json(attempt / "inputs.json"))
+        files = read_json(attempt / "inputs.json")
+        verify_compute_inputs(files)
+        progress(f"Verified the built executables and {len(files)} inputs in the batch allocation")
         run_dir = attempt / "run"
         run_dir.mkdir()
         result["mpi_hosts"] = verify_mpi(config["site"], config, run_dir, env, hosts)
@@ -544,6 +615,7 @@ def worker(attempt):
         case_cmd(config, "./case.submit", "--no-batch", env=env)
         result["history"] = verify_output(work / "case", run_dir, Path(config["build_prefix"]) / "bin/ncdump", env, offset)
         result["state"] = "passed"
+        progress(f"Verified smoke run and {len(result['history'])} CAM history files in {run_dir}")
     except (DeploymentError, OSError, subprocess.CalledProcessError) as error:
         result.update({"state": "failed", "error": str(error)})
         raise
@@ -584,9 +656,11 @@ def parse_args(argv):
     return args
 
 
-def main(argv):
+def execute(argv, logs):
     if len(argv) == 2 and argv[0] == "_worker":
-        worker(Path(argv[1]))
+        attempt = Path(argv[1])
+        logs.enter_context(deployment_log(attempt, "worker"))
+        worker(attempt)
         return 0
     args = parse_args(argv)
     config = settings(args)
@@ -600,6 +674,9 @@ def main(argv):
         root.mkdir(parents=True, exist_ok=True)
     if not root.is_dir():
         raise DeploymentError(f"No deployment root at {root}")
+    logs.enter_context(deployment_log(root, args.action))
+    progress(f"{timestamp()} {args.action} on {config['machine'].upper()} at {root}")
+    progress(f"Acquiring deployment lock at {root / '.deploy.lock'}")
     with locked(root / ".deploy.lock"):
         if args.action == "status":
             current = read_json(root / f"{config['machine']}-current.json", {})
@@ -615,6 +692,8 @@ def main(argv):
             result = (submit(config, args.retry) if args.action == "submit" else
                       {"state": "built" if args.action == "build" else "prepared", "deployment": config["key"]})
     print(json.dumps(result, indent=2, sort_keys=True), flush=True)
+    if args.wait and result["state"] in {"active", "scheduler-unconfirmed"}:
+        progress(f"Waiting for job {result['job_id']} (worker output at {Path(result['attempt']) / 'worker.log'})")
     while args.wait and result["state"] in {"active", "scheduler-unconfirmed"}:
         time.sleep(15)
         with locked(root / ".deploy.lock"):
@@ -627,10 +706,19 @@ def main(argv):
     return int(result["state"] == "failed")
 
 
+def main(argv):
+    with ExitStack() as logs:
+        try:
+            return execute(argv, logs)
+        except (DeploymentError, OSError, ValueError, subprocess.CalledProcessError) as error:
+            if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+                progress(error.stderr.strip())
+            progress(f"CESM3 deployment: {error}")
+            return 1
+        except KeyboardInterrupt:
+            progress("CESM3 deployment interrupted")
+            return 130
+
+
 if __name__ == "__main__":
-    try:
-        sys.exit(main(sys.argv[1:]))
-    except (DeploymentError, OSError, ValueError, subprocess.CalledProcessError) as error:
-        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
-            print(error.stderr.strip(), file=sys.stderr)
-        sys.exit(f"CESM3 deployment: {error}")
+    sys.exit(main(sys.argv[1:]))

@@ -28,6 +28,14 @@ the same options if you change a path or queue. `--machine ami` and
 deployment for the selected machine and root. Use `status --deployment KEY`
 with the printed key to inspect an earlier deployment.
 
+Deployment commands stream progress to the terminal and print the path to a
+new UTC-timestamped log under `<root>/logs/`. On AMI this defaults to
+`/CERES/sarb/$USER/cesm3-cam7/logs/`. Each log mirrors console output, including
+errors. On a rerun, a `Skipped` line shows the command and why it was skipped.
+For cached input downloads it shows the `curl` command template because the
+mirror URL and temporary filename are chosen only when a transfer is needed.
+`plan` prints the configuration without creating deployment files.
+
 The default build and tools prefixes are `cesm3-build` and `cesm3-tools`
 under the detected Conda installation's `envs` directory. Set `--conda`,
 `--build-prefix`, or `--tools-prefix` to use another installation. With
@@ -73,5 +81,6 @@ attempt after a recorded failure. If submission is ambiguous, `status`
 reports that ambiguity and preserves the saved job identity for reconciliation.
 An exit status of 2 indicates incomplete scheduler evidence. The worker log
 and receipt record the input check, MPI placement, CIME outcome, and history
-files. A fully verified attempt includes matching successful scheduler
-accounting.
+files. The worker mirrors its output to a timestamped log under its attempt's
+`logs/` directory. A fully verified attempt includes matching successful
+scheduler accounting.

@@ -9,6 +9,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 
 from cesm3_inputs import DeploymentError, atomic_json, read_json
+from cesm3_output import report_command
 
 
 def scheduler_environment(site):
@@ -171,8 +172,9 @@ def verify_mpi(site, deployment, run_dir, env, hosts):
     configure_mpi(site, Path(deployment["build_prefix"]), run_dir, env, hosts)
     work = Path(deployment["directory"])
     probe_output = run_dir / "mpi-io-probe.nc"
-    result = subprocess.run([work / "mpiexec.sh", "-n", str(sum(hosts.values())),
-                             work / "mpi-io-probe", probe_output], capture_output=True, text=True, env=env)
+    command = [work / "mpiexec.sh", "-n", str(sum(hosts.values())), work / "mpi-io-probe", probe_output]
+    report_command(command)
+    result = subprocess.run(command, capture_output=True, text=True, env=env)
     print(result.stdout, end="", flush=True)
     print(result.stderr, end="", flush=True)
     if result.returncode:

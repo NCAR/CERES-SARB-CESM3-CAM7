@@ -1,4 +1,6 @@
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -21,6 +23,52 @@ class DeploymentTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         self.sites = inputs.read_json(deploy.CONFIG / "sites.json")
+
+    def test_build_mirrors_live_subprocess_output_and_failures(self):
+        child = self.root / "build_step.py"
+        child.write_text(
+            "from pathlib import Path\n"
+            "import sys\n"
+            "import time\n"
+            "print('child stdout')\n"
+            "print('child stderr', file=sys.stderr)\n"
+            "for _ in range(200):\n"
+            "    if 'child stdout\\nchild stderr\\n' in Path(sys.argv[1]).read_text():\n"
+            "        break\n"
+            "    time.sleep(0.01)\n"
+            "else:\n"
+            "    raise SystemExit('output was not mirrored while the process was running')\n"
+            "raise SystemExit(int(sys.argv[2]))\n"
+        )
+        phase_log = self.root / "prepare.log"
+        logs = set()
+
+        def prepare(args, config, build):
+            log, = set((self.root / "logs").glob("build-*.log")) - logs
+            deploy.run([sys.executable, child, log, "7" if args.create_env else "0"], log=phase_log)
+            config["key"] = "example"
+
+        argv = ["build", "--machine", "ami", "--root", str(self.root)]
+        with patch.object(deploy.platform, "system", return_value="Linux"), \
+             patch.object(deploy.platform, "machine", return_value="x86_64"), \
+             patch.object(deploy, "prepare", side_effect=prepare):
+            for args, expected_status in ((argv, 0), ([*argv, "--create-env"], 1)):
+                with self.subTest(expected_status=expected_status):
+                    stdout, stderr = StringIO(), StringIO()
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        self.assertEqual(deploy.main(args), expected_status)
+                    log, = set((self.root / "logs").glob("build-*.log")) - logs
+                    logs.add(log)
+                    self.assertRegex(log.name, r"^build-\d{8}T\d{6}\.\d{6}Z-.+\.log$")
+                    self.assertIn(str(log), stderr.getvalue())
+                    text = log.read_text()
+                    self.assertEqual(text, stderr.getvalue() + stdout.getvalue())
+                    self.assertIn("child stdout\nchild stderr\n", text)
+                    if expected_status:
+                        self.assertIn("Command exited 7", text)
+                    else:
+                        self.assertEqual(json.loads(stdout.getvalue())["state"], "built")
+        self.assertEqual(phase_log.read_text().count("child stdout\nchild stderr\n"), 2)
 
     def test_host_detection_and_scheduler_commands(self):
         for host, machine in [
@@ -67,14 +115,18 @@ class DeploymentTests(unittest.TestCase):
             temporary = Path(args[args.index("--output") + 1])
             self.assertFalse(path.exists())
             temporary.write_bytes(b"partial" if args[-1].startswith("https://first") else data)
-            return subprocess.CompletedProcess(args, 0, "", "")
+            return 0
 
-        with patch.object(inputs, "input_mirrors", return_value=["https://first", "https://second"]):
-            with patch.object(inputs.subprocess, "run", side_effect=transfer) as curl:
+        stderr = StringIO()
+        with patch.object(inputs, "input_mirrors", return_value=["https://first", "https://second"]) as mirrors:
+            with patch.object(inputs, "stream_command", side_effect=transfer) as curl, redirect_stderr(stderr):
                 call = (path,), self.root, self.root, checksums, "ncdump", {}
                 self.assertEqual(inputs.stage_stock_inputs(*call, fetch=True), {str(path): len(data)})
                 self.assertEqual(inputs.stage_stock_inputs(*call, fetch=True), {str(path): len(data)})
                 self.assertEqual(curl.call_count, 2)
+            mirrors.assert_called_once()
+        self.assertIn("Skipped curl --fail", stderr.getvalue())
+        self.assertIn("inputs already verified in place", stderr.getvalue())
         self.assertEqual(path.read_bytes(), data)
         self.assertEqual(list(path.parent.iterdir()), [path])
 
@@ -108,12 +160,14 @@ class DeploymentTests(unittest.TestCase):
         config = {"directory": str(self.root)}
         attempt = self.root / "attempts/001"
         attempt.mkdir(parents=True)
-        inputs.atomic_json(attempt / "submission.json", {"job_name": "example"})
+        inputs.atomic_json(attempt / "submission.json", {"job_name": "example", "command": ["qsub", "-q", "K4-debug", "job.sh"]})
         state = {"state": "submission-unconfirmed"}
+        stderr = StringIO()
         with patch.object(deploy, "verify_build"), patch.object(deploy, "status", return_value=state):
-            with patch.object(deploy, "run") as command:
+            with patch.object(deploy, "run") as command, redirect_stderr(stderr):
                 self.assertEqual(deploy.submit(config, retry=True), state)
         command.assert_not_called()
+        self.assertIn("qsub -q K4-debug job.sh (smoke attempt 001 already recorded", stderr.getvalue())
 
     def test_allocation_checks_grid_engine_slots(self):
         hostfile = self.root / "hostfile"
@@ -157,9 +211,13 @@ class DeploymentTests(unittest.TestCase):
         inputs.atomic_json(self.root / "build.json", {"cesm_sha256": inputs.digest(executable),
                                                      "probe_sha256": inputs.digest(probe)})
         config = {"directory": str(self.root), "build_prefix": "/prefix"}
-        with patch.object(deploy, "run") as command:
+        stderr = StringIO()
+        with patch.object(deploy, "run") as command, redirect_stderr(stderr):
             deploy.build_case(config, {}, self.root / "build.log")
         command.assert_not_called()
+        self.assertIn("Skipped /prefix/bin/mpicc -Wall -Wextra", stderr.getvalue())
+        self.assertIn(f"Skipped cd {self.root / 'case'} && ./case.build", stderr.getvalue())
+        self.assertIn(f"Skipped ldd {executable}", stderr.getvalue())
         executable.write_bytes(b"changed")
         with self.assertRaisesRegex(inputs.DeploymentError, "changed verified executable"):
             deploy.build_case(config, {}, self.root / "build.log")
