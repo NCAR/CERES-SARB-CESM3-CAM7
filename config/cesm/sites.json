@@ -1,0 +1,17 @@
+{
+  "ami": {
+    "hostname": "^(?:rbsp1(?:\\.|$)|la[0-9]+-[ch]n-grid-ami[0-9]+-pi(?:\\.|$))",
+    "root": "/CERES/sarb/{user}/cesm3-cam7",
+    "queue": "scf.q",
+    "scheduler": "gridengine",
+    "settings": "/SPG_ops/utils/altair/current/default/common/settings.sh",
+    "parallel_environment": "make"
+  },
+  "k4": {
+    "hostname": "^(?:k(?:\\.larc\\.nasa\\.gov|$)|k[34](?:bc)?-li[0-9]+(?:-ib[0-9]+)?(?:\\.ccf-beowulf\\.ndc\\.nasa\\.gov|$)|k4r[0-9]+n[0-9]+(?:\\.|$))",
+    "root": "/hpnobackup2/{user}/cesm3-cam7",
+    "queue": "K4-debug",
+    "scheduler": "pbs",
+    "memory": "16gb"
+  }
+}

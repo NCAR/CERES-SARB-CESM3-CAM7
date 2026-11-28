@@ -1,0 +1,24 @@
+set(CESM_CONDA_PREFIX "@BUILD_PREFIX@")
+
+set(MPICC "${CESM_CONDA_PREFIX}/bin/mpicc")
+set(MPICXX "${CESM_CONDA_PREFIX}/bin/mpicxx")
+set(MPIFC "${CESM_CONDA_PREFIX}/bin/mpif90")
+set(SCC "${CESM_CONDA_PREFIX}/bin/gcc")
+set(SCXX "${CESM_CONDA_PREFIX}/bin/g++")
+set(SFC "${CESM_CONDA_PREFIX}/bin/gfortran")
+
+set(NETCDF_PATH "${CESM_CONDA_PREFIX}")
+set(PNETCDF_PATH "${CESM_CONDA_PREFIX}")
+set(LAPACK_LIBDIR "${CESM_CONDA_PREFIX}/lib")
+
+execute_process(
+  COMMAND "${NETCDF_PATH}/bin/nf-config" --flibs
+  OUTPUT_VARIABLE NETCDF_FORTRAN_LIBS
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  COMMAND_ERROR_IS_FATAL ANY)
+
+string(APPEND LDFLAGS " -Wl,-rpath,${CESM_CONDA_PREFIX}/lib")
+string(APPEND SLIBS
+       " ${NETCDF_FORTRAN_LIBS} -L${PNETCDF_PATH}/lib -lpnetcdf -llapack -lblas -ldl")
+string(APPEND CXX_LIBS " -lstdc++")
+set(SUPPORTS_CXX "TRUE")

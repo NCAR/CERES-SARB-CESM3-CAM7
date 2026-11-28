@@ -14,6 +14,13 @@ covering the recipient's simulation dates, together with the namelist settings
 below. The separate LW omega/g table is only needed for the remapping method
 with prescribed LW scattering.
 
+## AMI and K4 smoke deployment
+
+[`scripts/deploy_cesm3.py`](scripts/deploy_cesm3.py) builds and verifies the
+stock beta08 CAM7 smoke case on AMI and K4. It supports existing Conda
+prefixes, stages the inputs for the generated CIME case, and keeps a record
+of the build and batch job. See the [cluster deployment guide](docs/cluster-deployment.md).
+
 ## Supported configuration
 
 - **CAM7 physics**, with the original integration based on CESM

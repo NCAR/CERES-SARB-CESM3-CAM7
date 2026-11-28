@@ -1,0 +1,77 @@
+# CESM3 CAM7 smoke deployment on AMI and K4
+
+The driver uses CESM `cesm3_0_beta08` at `8ce857e8ba55` with CAM `cam6_4_161`
+and the GNU compatibility patch tested on Orion. It builds a stock CAM7
+LT-58L case on `ne3pg3_ne3pg3_mt232` with year-2000 climatological forcing,
+four MPI ranks, and six steps. It requests a short CAM history stream with
+surface pressure to verify model I/O. A production f09/L32/MAM4 test needs
+its experiment's selected forcing, user mods, and any ERA5, AOD, or optics
+inputs in addition to stock CESM data.
+
+## Run on the target cluster
+
+From the repository root, use Python 3.9 or newer on the AMI or K login shell.
+The driver uses the site's batch scheduler to run the smoke case. Run the
+build from a filesystem and host suitable for compilation and source staging.
+
+```bash
+python3 scripts/deploy_cesm3.py plan
+python3 scripts/deploy_cesm3.py build --create-env
+python3 scripts/deploy_cesm3.py submit --wait
+```
+
+`plan` prints the selected profile and paths. `prepare` goes through case
+configuration and input staging. `build` also builds `cesm.exe` and the MPI
+probe, and `submit` builds as needed before submitting the smoke job. Repeat
+the same options if you change a path or queue. `--machine ami` and
+`--machine k4` override hostname detection. `status` reports the latest
+deployment for the selected machine and root. Use `status --deployment KEY`
+with the printed key to inspect an earlier deployment.
+
+The default build and tools prefixes are `cesm3-build` and `cesm3-tools`
+under the detected Conda installation's `envs` directory. Set `--conda`,
+`--build-prefix`, or `--tools-prefix` to use another installation. With
+`--create-env`, the driver fills missing prefixes from the explicit Linux
+x86-64 package locks. Build compute packages use GCC and Open MPI with
+matching parallel NetCDF, HDF5, PnetCDF, ParallelIO, and ESMF builds. The
+tools prefix provides Perl and XML::LibXML for CTSM. The driver records
+the actual installed package versions and build identifiers.
+
+The [site profiles](../config/cesm/sites.json) use `scf.q` and the `make`
+parallel environment on AMI, and `K4-debug` with one node on K4. Override the
+queue with `--queue`. The default smoke walltime is one hour. Both profiles
+submit a site-native job that checks the allocation and inputs before running
+CIME within that allocation. A multi-host AMI job uses Open MPI's Grid Engine
+integration or passes Grid Engine's exact host and slot list to its `qrsh`
+launcher. Every smoke job checks rank placement and collective NetCDF
+write/read before launching CESM.
+
+## Input data and restartable staging
+
+The default roots are `/CERES/sarb/$USER/cesm3-cam7` on AMI and
+`/hpnobackup2/$USER/cesm3-cam7` on K4. Override with `--root` and point
+`--inputdata` at a compute-readable cache to reuse it. Use
+`prepare --check-inputs-only` to inventory a case against a pre-staged or
+read-only cache. An optional `--checksums FILE` accepts a `sha256sum` manifest
+whose paths are relative to the cache root.
+
+Input staging uses CIME's generated `Buildconf/*.input_data_list` files and
+the HTTPS mirrors configured by the pinned CESM checkout, including NCAR
+GDEX. Each missing stock file is downloaded beside its destination and moved
+into place after verification. Transfers preserve the cache layout so it can
+be seeded from a verified copy if the target host lacks HTTPS access. A build
+uses an existing source tree selected by `--source`, or clones its own pinned
+checkout and initializes required components with `git-fleximod`. Source
+staging also fetches the yaml-cpp revision required by TUV-x. To use a
+pre-staged checkout, supply `--yaml-cpp` with that revision.
+
+Each deployment directory holds provenance, build logs, hashes of both
+executables, and `attempts/NNN` records. Identical builds reuse the verified
+executables. An existing job is tracked by its saved scheduler ID or recovered
+by job name after an interrupted submission. `submit --retry` starts a fresh
+attempt after a recorded failure. If submission is ambiguous, `status`
+reports that ambiguity and preserves the saved job identity for reconciliation.
+An exit status of 2 indicates incomplete scheduler evidence. The worker log
+and receipt record the input check, MPI placement, CIME outcome, and history
+files. A fully verified attempt includes matching successful scheduler
+accounting.
