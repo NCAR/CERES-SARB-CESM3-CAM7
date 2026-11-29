@@ -66,7 +66,8 @@ per UTC day, from 03 UTC through the next midnight. It shows daily series
 for the globe and the twelve DAVINCI aerosol regions from `sarb_aod`.
 Each series has one column per region. Two 30 by 30 degree maps for the
 latest complete day use two decimals. The tables and maps fit within
-80 columns. Add `--watch` to follow new days until the worker finishes.
+80 columns. Add `--watch` to refresh the full series when another day
+completes, until the worker finishes.
 
 ~~~bash
 ~/miniforge3/envs/sarb-aod/bin/python -Bu scripts/monitor_cam7_aod.py

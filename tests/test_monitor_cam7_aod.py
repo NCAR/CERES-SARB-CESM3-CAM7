@@ -76,7 +76,7 @@ class AodMonitorTests(unittest.TestCase):
             self.assertIn("Worker passed. 2 AOD samples reported", status.getvalue())
 
     @unittest.skipUnless(find_spec("sarb_aod"), "Requires the DAVINCI regions from sarb-aod")
-    def test_daily_terminal_report_has_complete_days_and_fits_80_columns(self):
+    def test_daily_watch_refreshes_complete_series_within_80_columns(self):
         import numpy as np
         from netCDF4 import Dataset
         from cam7_aod_daily import COLUMN_NAMES, DailyReport, region_names
@@ -110,22 +110,40 @@ class AodMonitorTests(unittest.TestCase):
 
             report = DailyReport(region_names([]), maps=True)
             output = StringIO()
-            with redirect_stdout(output), redirect_stderr(StringIO()):
-                self.assertEqual(monitor.monitor(attempt, watch=False, interval=1, daily=report), 0)
+            first_display = []
+
+            def complete_second_day(_):
+                first_display.append(output.getvalue())
+                self.assertEqual(report.reported, {"2026-06-01"})
+                self.assertIn(24, report.days["2026-06-01"])
+                self.assertEqual(set(report.days["2026-06-02"]), {3})
+                with Dataset(history, "a") as data:
+                    data["time"][9:16] = np.arange(10, 17) / 8
+                    for name, values in fields.items():
+                        data[name][9:16, ...] = np.tile(values, (7, 1, 1))
+                atomic_json(attempt / "worker.json", {"state": "passed"})
+
+            with redirect_stdout(output), redirect_stderr(StringIO()), \
+                    patch.object(monitor.time, "sleep", side_effect=complete_second_day) as poll:
+                self.assertEqual(monitor.monitor(attempt, watch=True, interval=1, daily=report), 0)
+            poll.assert_called_once_with(1)
             text = output.getvalue()
             lines = text.splitlines()
             self.assertIn("DAILY 550 nm AOD | REGION COLUMNS", text)
             headers = [line.split()[2:] for line in lines if line.startswith("UTC day")]
-            self.assertEqual(headers, [[COLUMN_NAMES[name] for name in report.regions]] * 3)
-            self.assertEqual(report.reported, {"2026-06-01"})
-            self.assertIn(24, report.days["2026-06-01"])
-            self.assertEqual(set(report.days["2026-06-02"]), {3})
+            self.assertEqual(headers, [[COLUMN_NAMES[name] for name in report.regions]] * 6)
+            self.assertEqual(report.reported, {"2026-06-01", "2026-06-02"})
             self.assertEqual(max(map(len, lines)), 77)
-            data_rows = [line.split() for line in lines
+            refresh = text[len(first_display[0]):]
+            data_rows = [line.split() for line in refresh.splitlines()
                          if line.startswith("2026-06-01 ") and len(line.split()) == len(report.regions) + 1]
             self.assertEqual([row[1] for row in data_rows], [".545", ".840", ".840"])
             western_us = report.regions.index("western_us") + 1
             self.assertEqual([row[western_us] for row in data_rows], [".780", ".790", ".780"])
+            self.assertEqual(sum(line.startswith("2026-06-02 ") and len(line.split()) == len(report.regions) + 1
+                                 for line in refresh.splitlines()), 3)
+            self.assertIn("2026-06-02 | MATCHED 550 nm AOD", refresh)
+            self.assertNotIn("2026-06-01 | MATCHED 550 nm AOD", refresh)
             self.assertIn("RMSE 0.0100  Coverage 50.0%", text)
             self.assertIn(".78", text.rsplit("CAM7 AODVISdn", 1)[-1].split())
             self.assertIn("Latitude and longitude labels are box centers in degrees.", text)

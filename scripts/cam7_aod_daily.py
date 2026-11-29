@@ -171,8 +171,8 @@ class DailyReport:
 
     def show_new(self):
         complete = [day for day, windows in sorted(self.days.items())
-                    if set(windows) == WINDOW_ENDS and day not in self.reported]
-        if not complete:
+                    if set(windows) == WINDOW_ENDS]
+        if not set(complete) - self.reported:
             return
         if not self.reported:
             print_region_key(self.regions)
