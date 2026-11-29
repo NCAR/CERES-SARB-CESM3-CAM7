@@ -123,20 +123,53 @@ class DeploymentTests(unittest.TestCase):
             director, direct, inputs.GDEX_INPUT_MIRROR, "https://ftp.cgd.ucar.edu/cesm/inputdata",
         ])
 
+    def test_transfer_reports_live_percentage_and_time_remaining(self):
+        url = "https://example.com/input.nc"
+        redirects = "HTTP/2 307\r\nContent-Length: 173\r\n\r\n"
+        known_size = "HTTP/2 200\r\ncOnTenT-LeNGTh: 4096\r\n\r\n"
+        unknown_size = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        for get_headers, head_headers in ((known_size, None), (unknown_size, known_size), (unknown_size, "")):
+            with self.subTest(get_headers=get_headers, head_headers=head_headers):
+                stderr = StringIO()
+                temporary = self.root / "input.nc"
+                with patch.object(inputs.subprocess, "Popen") as popen, \
+                     patch.object(inputs.subprocess, "run") as head, \
+                     patch.object(inputs.time, "monotonic", side_effect=[0, 5]), redirect_stderr(stderr):
+                    process = popen.return_value.__enter__.return_value
+                    process.wait.side_effect = [subprocess.TimeoutExpired("curl", 5), 0]
+                    process.poll.return_value = 0
+                    head.return_value = subprocess.CompletedProcess([], 0, head_headers or "", "")
+
+                    def start(command, **kwargs):
+                        Path(command[command.index("--dump-header") + 1]).write_text(redirects + get_headers)
+                        Path(command[command.index("--output") + 1]).write_bytes(b"x" * 2048)
+                        return popen.return_value
+
+                    popen.side_effect = start
+                    self.assertEqual(inputs.transfer_file(temporary, url, {}), (0, ""))
+                if head_headers is None:
+                    head.assert_not_called()
+                else:
+                    head.assert_called_once()
+                    self.assertIn("--head", head.call_args.args[0])
+                if head_headers == "":
+                    self.assertIn("2.0 KiB | 410 B/s | total size unknown | time remaining unknown", stderr.getvalue())
+                else:
+                    self.assertIn("50.0% | 2.0 KiB / 4.0 KiB | 410 B/s | time remaining 0:00:05", stderr.getvalue())
+
     def test_download_is_published_after_validation_and_reused(self):
         path = self.root / "atm/table.txt"
         data = b"CESM data"
         checksums = {Path("atm/table.txt"): hashlib.sha256(data).hexdigest()}
 
-        def transfer(args, **kwargs):
-            temporary = Path(args[args.index("--output") + 1])
+        def transfer(temporary, url, env):
             self.assertFalse(path.exists())
-            temporary.write_bytes(b"partial" if args[-1].startswith("https://first") else data)
-            return 0
+            temporary.write_bytes(b"partial" if url.startswith("https://first") else data)
+            return 0, ""
 
         stderr = StringIO()
         with patch.object(inputs, "input_mirrors", return_value=["https://first", "https://second"]) as mirrors:
-            with patch.object(inputs, "stream_command", side_effect=transfer) as curl, redirect_stderr(stderr):
+            with patch.object(inputs, "transfer_file", side_effect=transfer) as curl, redirect_stderr(stderr):
                 call = (path,), self.root, self.root, checksums, "ncdump", {}
                 self.assertEqual(inputs.stage_stock_inputs(*call, fetch=True), {str(path): len(data)})
                 self.assertEqual(inputs.stage_stock_inputs(*call, fetch=True), {str(path): len(data)})
@@ -144,6 +177,7 @@ class DeploymentTests(unittest.TestCase):
             mirrors.assert_called_once()
         self.assertIn("Skipped curl --fail", stderr.getvalue())
         self.assertIn("inputs already verified in place", stderr.getvalue())
+        self.assertIn("100%, time remaining 0:00:00", stderr.getvalue())
         self.assertEqual(path.read_bytes(), data)
         self.assertEqual(list(path.parent.iterdir()), [path])
 

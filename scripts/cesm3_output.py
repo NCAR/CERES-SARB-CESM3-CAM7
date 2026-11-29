@@ -26,18 +26,16 @@ def report_command(command, *, cwd=None, skip_reason=None, stream=None):
     print(f"{timestamp()} {message}", file=sys.stderr if stream is None else stream, flush=True)
 
 
-def stream_command(command, *, cwd=None, env=None, stream=None, tail=None):
+def stream_command(command, *, cwd=None, env=None, stream=None):
     stream = sys.stderr if stream is None else stream
     report_command(command, cwd=cwd, stream=stream)
     env = {**(os.environ if env is None else env), "PYTHONUNBUFFERED": "1"}
     with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
-        # Keep carriage returns so transfer progress can update the same terminal line.
+        # Keep carriage returns so subprocess progress can update the same terminal line.
         with TextIOWrapper(process.stdout, errors="replace", newline="") as output:
             for line in output:
                 stream.write(line)
                 stream.flush()
-                if tail is not None:
-                    tail.append(line)
     return process.returncode
 
 

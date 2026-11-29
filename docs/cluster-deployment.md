@@ -68,8 +68,10 @@ the HTTPS mirrors configured by the pinned CESM checkout. For NCAR GDEX
 dataset `d651077`, the driver tries the public OSDF cache via the director,
 then the direct GDEX HTTPS endpoint and the configured origin.
 Each missing stock file is downloaded beside its destination and moved into
-place after verification. The transfer meter shows bytes received, rate, and
-estimated time remaining when the server supplies the file size. Transfers
+place after verification. During a download, the terminal and run log show
+bytes received, current rate, percent complete, and estimated time remaining.
+The driver checks the response for the total size and tries a HEAD request if
+the response omits it. Percentage and ETA require a known total size. Transfers
 preserve the cache layout so it can be seeded from a verified copy if the
 target host lacks HTTPS access. A build
 uses an existing source tree selected by `--source`, or clones its own pinned

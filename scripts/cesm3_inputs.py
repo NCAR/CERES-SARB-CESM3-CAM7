@@ -1,19 +1,21 @@
 """Inventory and stage input data for a configured CESM case."""
 
-from collections import deque
 import contextlib
+from datetime import timedelta
 import fcntl
 import hashlib
 import json
+from math import ceil
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
-from cesm3_output import progress, report_command, stream_command
+from cesm3_output import progress, report_command
 
 
 GDEX_INPUT_MIRROR = "https://osdf-data.gdex.ucar.edu/ncar/gdex/d651077/cesmdata/inputdata"
@@ -21,6 +23,8 @@ GDEX_ALTERNATE_MIRRORS = (
     "https://osdf-director.osg-htc.org/ncar/gdex/d651077/cesmdata/inputdata",
     "https://data.gdex.ucar.edu/d651077/cesmdata/inputdata",
 )
+CURL_HTTPS = ("curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https")
+DOWNLOAD_PROGRESS_SECONDS = 5
 
 
 class DeploymentError(Exception):
@@ -150,10 +154,91 @@ def input_mirrors(source):
     return list(dict.fromkeys(mirrors))
 
 
-def download_command(output, url):
-    return ["curl", "--fail", "--show-error", "--location", "--retry", "2",
+def download_command(output, headers, url):
+    return [*CURL_HTTPS, "--retry", "2",
             "--connect-timeout", "20", "--speed-time", "90", "--speed-limit", "1024",
-            "--proto", "=https", "--proto-redir", "=https", "--output", output, url]
+            "--dump-header", headers, "--output", output, url]
+
+
+def response_size(headers):
+    final = headers.replace("\r\n", "\n").strip().rsplit("\n\n", 1)[-1]
+    if not re.match(r"HTTP/\S+ 200(?:\s|$)", final):
+        return None
+    length = re.search(r"^Content-Length:[ \t]*([0-9]{1,19})[ \t]*$", final, re.IGNORECASE | re.MULTILINE)
+    return (int(length[1]) or None) if length else None
+
+
+def head_size(url, env):
+    command = [*CURL_HTTPS, "--head", "--connect-timeout", "5", "--max-time", "8", url]
+    report_command(command)
+    result = subprocess.run(command, capture_output=True, text=True, errors="replace", env=env)
+    return response_size(result.stdout) if result.returncode == 0 else None
+
+
+def file_size(path):
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def format_size(size):
+    if size >= 1024**2:
+        return f"{size / 1024**2:,.1f} MiB"
+    if size >= 1024:
+        return f"{size / 1024:,.1f} KiB"
+    return f"{size:,.0f} B"
+
+
+def report_transfer(received, total, rate):
+    amount = format_size(received)
+    speed = f"{format_size(rate)}/s"
+    if total is None or received > total:
+        progress(f"Download {amount} | {speed} | total size unknown | time remaining unknown")
+        return
+    remaining = "unknown"
+    if received == total:
+        remaining = timedelta(0)
+    elif rate > 0:
+        remaining = timedelta(seconds=ceil((total - received) / rate))
+    progress(f"Download {100 * received / total:.1f}% | {amount} / {format_size(total)} | {speed} | time remaining {remaining}")
+
+
+def transfer_file(temporary, url, env):
+    with tempfile.NamedTemporaryFile(dir=temporary.parent) as headers, \
+         tempfile.TemporaryFile(mode="w+t", errors="replace") as diagnostics:
+        header_path = Path(headers.name)
+        command = download_command(temporary, header_path, url)
+        report_command(command)
+        with subprocess.Popen(command, stdout=diagnostics, stderr=subprocess.STDOUT, env=env) as process:
+            previous_time, previous_bytes = time.monotonic(), 0
+            total, checked_head = None, False
+            try:
+                while True:
+                    try:
+                        returncode = process.wait(timeout=DOWNLOAD_PROGRESS_SECONDS)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    received = file_size(temporary)
+                    if total is None:
+                        total = response_size(header_path.read_text(errors="replace"))
+                        if total is None and received and not checked_head:
+                            checked_head = True
+                            total = head_size(url, env)
+                            received = file_size(temporary)
+                    now = time.monotonic()
+                    rate = max(0, (received - previous_bytes) / (now - previous_time))
+                    report_transfer(received, total, rate)
+                    previous_time, previous_bytes = now, received
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+        diagnostics.seek(0)
+        messages = diagnostics.read().strip()
+    if messages:
+        progress(messages)
+    return returncode, messages
 
 
 def download_file(target, relative, mirrors, expected_hash, ncdump, env):
@@ -163,9 +248,7 @@ def download_file(target, relative, mirrors, expected_hash, ncdump, env):
         temporary = Path(directory) / target.name
         for mirror in mirrors:
             url = f"{mirror}/{quote(relative.as_posix())}"
-            command = download_command(temporary, url)
-            tail = deque(maxlen=4)
-            returncode = stream_command(command, env=env, tail=tail)
+            returncode, messages = transfer_file(temporary, url, env)
             if not returncode:
                 verified = input_problem(temporary, expected_hash, ncdump, env, None)
                 if isinstance(verified, dict):
@@ -174,11 +257,11 @@ def download_file(target, relative, mirrors, expected_hash, ncdump, env):
                     temporary.replace(target)
                     stat = target.stat()
                     verified["stat"] = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
-                    progress(f"Staged and verified {target} ({stat.st_size:,} bytes)")
+                    progress(f"Staged and verified {target} ({stat.st_size:,} bytes, 100%, time remaining 0:00:00)")
                     return verified
                 errors.append(f"{url}: {verified}")
             else:
-                errors.append(f"{url}: curl exited {returncode} ({''.join(tail).strip()})")
+                errors.append(f"{url}: curl exited {returncode} ({messages})")
             progress(f"Input transfer failed for {errors[-1]}")
             temporary.unlink(missing_ok=True)
     raise DeploymentError(f"Unable to fetch {relative}\n" + "\n".join(errors))
@@ -208,7 +291,7 @@ def stage_stock_inputs(paths, cache, source, checksums, ncdump, env, fetch):
         progress(f"Checked {len(paths)} CESM inputs under {cache} "
                  f"({verified} verified in place, {len(missing)} missing, {len(blockers)} invalid)")
         if verified and fetch:
-            report_command(download_command("<temporary-file>", "<CESM-input-URL>"),
+            report_command(download_command("<temporary-file>", "<response-headers>", "<CESM-input-URL>"),
                            skip_reason=f"download command template for inputs already verified in place ({verified} reusable)")
         if blockers or (missing and not fetch):
             failures = blockers + [f"Missing {path}" for path, _, _ in missing]
