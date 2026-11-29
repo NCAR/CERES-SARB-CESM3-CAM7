@@ -46,6 +46,22 @@ Test history has three-hour column AOD at 550, 350, and 1020 nm and 550 nm
 absorption AOD. CAM saves both daytime and day/night fields alongside the AOD
 nudging diagnostics. The 3D spectral-band writer is disabled for this test.
 
+### Check AMI input coverage beyond June
+
+Run from the CAM7 checkout on AMI using the VIIRS processing environment.
+
+~~~bash
+~/miniforge3/envs/sarb-aod/bin/python -Bu scripts/check_cam7_coverage.py
+~~~
+
+The default inventory spans June 1 through November 30, 2026. It reports the
+latest continuous date with published VIIRS and the date possible with more
+gridding from readable NOAA-20 DB 002 and DT 021 granules. ERA5 coverage
+includes the next day at 00 UTC. For QFED it reads the source date axes for
+the required species and matching replacements recorded by prior setups.
+The inventory reads file metadata and date coordinates. CAM7 submission
+runs the input validation before it queues the model.
+
 ## Smoke deployment
 
 The driver uses CESM `cesm3_0_beta08` at `8ce857e8ba55` with CAM `cam6_4_161`
