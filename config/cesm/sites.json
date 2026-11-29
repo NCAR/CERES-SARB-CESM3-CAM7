@@ -5,7 +5,8 @@
     "queue": "scf.q",
     "scheduler": "gridengine",
     "settings": "/SPG_ops/utils/altair/current/default/common/settings.sh",
-    "parallel_environment": "make"
+    "parallel_environment": "make",
+    "prefer_direct_gdex": true
   },
   "k4": {
     "hostname": "^(?:k(?:\\.larc\\.nasa\\.gov|$)|k[34](?:bc)?-li[0-9]+(?:-ib[0-9]+)?(?:\\.ccf-beowulf\\.ndc\\.nasa\\.gov|$)|k4r[0-9]+n[0-9]+(?:\\.|$))",

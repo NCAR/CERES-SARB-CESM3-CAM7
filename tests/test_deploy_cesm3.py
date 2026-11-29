@@ -106,7 +106,7 @@ class DeploymentTests(unittest.TestCase):
         modules = list(deploy.git_modules(self.root, os.environ.copy()))
         self.assertEqual(modules, [{"path": "libraries/Optional", "fxtag": "v1", "fxrequired": "ToplevelOptional"}])
 
-    def test_gdex_prefers_osdf_cache_and_keeps_direct_mirrors(self):
+    def test_gdex_prefers_the_working_public_route_for_each_site(self):
         director = "https://osdf-director.osg-htc.org/ncar/gdex/d651077/cesmdata/inputdata"
         direct = "https://data.gdex.ucar.edu/d651077/cesmdata/inputdata"
         config = self.root / "ccs_config/config_inputdata.xml"
@@ -119,9 +119,11 @@ class DeploymentTests(unittest.TestCase):
             '<server CLM_USRDAT_NAME="NEON"><protocol>wget</protocol><address>https://neon/</address></server>'
             "</config_inputdata>"
         )
-        self.assertEqual(inputs.input_mirrors(self.root), [
-            director, direct, inputs.GDEX_INPUT_MIRROR, "https://ftp.cgd.ucar.edu/cesm/inputdata",
-        ])
+        fallback = [inputs.GDEX_INPUT_MIRROR, "https://ftp.cgd.ucar.edu/cesm/inputdata"]
+        for site, order in (("ami", [direct, director]), ("k4", [director, direct])):
+            with self.subTest(site=site):
+                mirrors = inputs.input_mirrors(self.root, prefer_direct_gdex=self.sites[site].get("prefer_direct_gdex", False))
+                self.assertEqual(mirrors, [*order, *fallback])
 
     def test_transfer_reports_live_percentage_and_time_remaining(self):
         url = "https://example.com/input.nc"
@@ -164,17 +166,21 @@ class DeploymentTests(unittest.TestCase):
 
         def transfer(temporary, url, env):
             self.assertFalse(path.exists())
+            if url.startswith("https://unreachable/"):
+                return 28, "Connection timed out"
             temporary.write_bytes(b"partial" if url.startswith("https://first") else data)
             return 0, ""
 
         stderr = StringIO()
-        with patch.object(inputs, "input_mirrors", return_value=["https://first", "https://second"]) as mirrors:
+        urls = ["https://unreachable", "https://first", "https://second"]
+        with patch.object(inputs, "input_mirrors", return_value=urls) as mirrors:
             with patch.object(inputs, "transfer_file", side_effect=transfer) as curl, redirect_stderr(stderr):
                 call = (path,), self.root, self.root, checksums, "ncdump", {}
                 self.assertEqual(inputs.stage_stock_inputs(*call, fetch=True), {str(path): len(data)})
                 self.assertEqual(inputs.stage_stock_inputs(*call, fetch=True), {str(path): len(data)})
-                self.assertEqual(curl.call_count, 2)
+                self.assertEqual([call.args[1] for call in curl.call_args_list], [f"{url}/atm/table.txt" for url in urls])
             mirrors.assert_called_once()
+        self.assertIn("curl exited 28 (Connection timed out)", stderr.getvalue())
         self.assertIn("Skipped curl --fail", stderr.getvalue())
         self.assertIn("inputs already verified in place", stderr.getvalue())
         self.assertIn("100%, time remaining 0:00:00", stderr.getvalue())

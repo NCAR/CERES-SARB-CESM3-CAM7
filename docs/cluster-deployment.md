@@ -64,9 +64,13 @@ read-only cache. An optional `--checksums FILE` accepts a `sha256sum` manifest
 whose paths are relative to the cache root.
 
 Input staging uses CIME's generated `Buildconf/*.input_data_list` files and
-the HTTPS mirrors configured by the pinned CESM checkout. For NCAR GDEX
-dataset `d651077`, the driver tries the public OSDF cache via the director,
-then the direct GDEX HTTPS endpoint and the configured origin.
+the HTTPS mirrors configured by the pinned CESM checkout. The six-step case
+initializes active CLM6 land, so its inventory includes a land restart to
+interpolate and the SNICAR snow aging and optics tables. For NCAR GDEX dataset
+`d651077`, AMI tries direct GDEX HTTPS first. K4 tries the public OSDF cache
+via the director first. Each site can fall back to the other public route
+and the configured mirrors. Connection attempts time out after ten seconds,
+with retries reserved for faster transient failures.
 Each missing stock file is downloaded beside its destination and moved into
 place after verification. During a download, the terminal and run log show
 bytes received, current rate, percent complete, and estimated time remaining.

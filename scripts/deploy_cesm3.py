@@ -515,7 +515,8 @@ def prepare(args, config, build):
         cache.mkdir(parents=True, exist_ok=True)
     paths = prepare_case(config, env, log)
     ncdump = Path(config["build_prefix"]) / "bin/ncdump"
-    files = stage_stock_inputs(paths, cache, Path(config["source"]), checksums, ncdump, env, not args.check_inputs_only)
+    files = stage_stock_inputs(paths, cache, Path(config["source"]), checksums, ncdump, env, not args.check_inputs_only,
+                               prefer_direct_gdex=config["site"].get("prefer_direct_gdex", False))
     # The generated inventory itself is independent of individual job attempts.
     # A running job uses its own snapshot, so refreshing this file is safe.
     atomic_json(work / "inputs.json", files)

@@ -19,10 +19,8 @@ from cesm3_output import progress, report_command
 
 
 GDEX_INPUT_MIRROR = "https://osdf-data.gdex.ucar.edu/ncar/gdex/d651077/cesmdata/inputdata"
-GDEX_ALTERNATE_MIRRORS = (
-    "https://osdf-director.osg-htc.org/ncar/gdex/d651077/cesmdata/inputdata",
-    "https://data.gdex.ucar.edu/d651077/cesmdata/inputdata",
-)
+GDEX_OSDF_DIRECTOR = "https://osdf-director.osg-htc.org/ncar/gdex/d651077/cesmdata/inputdata"
+GDEX_DIRECT_MIRROR = "https://data.gdex.ucar.edu/d651077/cesmdata/inputdata"
 CURL_HTTPS = ("curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https")
 DOWNLOAD_PROGRESS_SECONDS = 5
 
@@ -140,7 +138,7 @@ def input_problem(path, expected_hash, ncdump, env, receipt):
     return {"stat": fingerprint, "expected_sha256": expected_hash}
 
 
-def input_mirrors(source):
+def input_mirrors(source, *, prefer_direct_gdex=False):
     config = ET.parse(source / "ccs_config/config_inputdata.xml")
     mirrors = [
         address.rstrip("/") for server in config.findall("server")
@@ -150,13 +148,16 @@ def input_mirrors(source):
     if GDEX_INPUT_MIRROR in mirrors:
         # Both public routes serve the same GDEX dataset if the configured origin is unavailable.
         index = mirrors.index(GDEX_INPUT_MIRROR)
-        mirrors[index:index] = GDEX_ALTERNATE_MIRRORS
+        if prefer_direct_gdex:
+            mirrors[index:index] = [GDEX_DIRECT_MIRROR, GDEX_OSDF_DIRECTOR]
+        else:
+            mirrors[index:index] = [GDEX_OSDF_DIRECTOR, GDEX_DIRECT_MIRROR]
     return list(dict.fromkeys(mirrors))
 
 
 def download_command(output, headers, url):
-    return [*CURL_HTTPS, "--retry", "2",
-            "--connect-timeout", "20", "--speed-time", "90", "--speed-limit", "1024",
+    return [*CURL_HTTPS, "--retry", "2", "--retry-max-time", "8",
+            "--connect-timeout", "10", "--speed-time", "90", "--speed-limit", "1024",
             "--dump-header", headers, "--output", output, url]
 
 
@@ -267,7 +268,7 @@ def download_file(target, relative, mirrors, expected_hash, ncdump, env):
     raise DeploymentError(f"Unable to fetch {relative}\n" + "\n".join(errors))
 
 
-def stage_stock_inputs(paths, cache, source, checksums, ncdump, env, fetch):
+def stage_stock_inputs(paths, cache, source, checksums, ncdump, env, fetch, *, prefer_direct_gdex=False):
     receipt_path = cache / ".cesm3-cam7-input-cache.json"
     # Serialize publishers of all smoke deployments sharing this cache.
     lock = locked(cache / ".cesm3-cam7-input-cache.lock") if fetch else contextlib.nullcontext()
@@ -297,7 +298,7 @@ def stage_stock_inputs(paths, cache, source, checksums, ncdump, env, fetch):
             failures = blockers + [f"Missing {path}" for path, _, _ in missing]
             raise DeploymentError("Input staging is incomplete\n" + "\n".join(failures))
         if missing:
-            mirrors = input_mirrors(source)
+            mirrors = input_mirrors(source, prefer_direct_gdex=prefer_direct_gdex)
             if not mirrors:
                 raise DeploymentError("The pinned CESM configuration contains no HTTPS input mirrors")
             for path, relative, expected_hash in missing:
