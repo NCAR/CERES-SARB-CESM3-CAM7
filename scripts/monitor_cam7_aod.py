@@ -19,7 +19,6 @@ from cesm3_output import progress, timestamp
 from deploy_cesm3 import CONFIG, current_deployment_file, latest_attempt
 
 
-REQUIRED = ("AODNDG_MASK", "AODNDG_OBS", "AODNDG_MODEL_PRE", "AODNDG_MODEL_POST")
 FIXED = ("AODNDG_FIXED_PRE", "AODNDG_FIXED_POST")
 COLUMNS = (
     "time_utc", "matched_cells", "matched_area_pct", "viirs_mean",
@@ -60,17 +59,24 @@ def errors(model, obs, weights):
     return np.average(delta, weights=weights), np.sqrt(np.average(delta ** 2, weights=weights))
 
 
-def compare(history, index, weights):
-    mask, obs, before, after = [samples_at(history[name], index) for name in REQUIRED]
+def observation_at(history, index):
+    mask = samples_at(history["AODNDG_MASK"], index)
+    obs = samples_at(history["AODNDG_OBS"], index)
     if not np.isin(mask, (0.0, 1.0)).all():
         return None
     matched = mask == 1
-    # The model and mask are written across the full grid. VIIRS fill is
-    # expected outside the mask, where a comparison has no meaning.
-    if not all(np.isfinite(values).all() for values in (before, after, obs[matched])):
+    eligible = obs[matched]
+    if not np.isfinite(eligible).all() or np.any(eligible < 0):
         return None
-    if np.any(obs[matched] < 0):
+    return matched, obs
+
+
+def compare(history, index, weights, observation):
+    before = samples_at(history["AODNDG_MODEL_PRE"], index)
+    after = samples_at(history["AODNDG_MODEL_POST"], index)
+    if not np.isfinite(before).all() or not np.isfinite(after).all():
         return None
+    matched, obs = observation
     paired = weights[matched]
     matched_area = paired.sum()
     row = {"matched_cells": int(matched.sum()), "matched_area_pct": 100 * matched_area / weights.sum()}
@@ -94,11 +100,16 @@ def compare(history, index, weights):
     return row
 
 
-def read_samples(path, seen):
+def read_samples(path, seen, daily=None):
     with Dataset(path, "r") as history:
         weights = area_weights(history)
+        if daily is not None:
+            from cam7_aod_daily import grid_regions, summarize_window
+            latitude = np.ma.asarray(history["lat"][:], dtype=float).filled(np.nan)
+            longitude = np.ma.asarray(history["lon"][:], dtype=float).filled(np.nan)
+            grid = grid_regions(latitude, longitude, daily.regions)
         clock = history["time"]
-        rows, pending = [], False
+        rows, pending = [], len(clock) == 0
         for index, value in enumerate(clock[:]):
             record = (path, index)
             if record in seen:
@@ -106,24 +117,36 @@ def read_samples(path, seen):
             if np.ma.is_masked(value) or not np.isfinite(value):
                 pending = True
                 continue
-            row = compare(history, index, weights)
-            if row is None:
+            observation = observation_at(history, index)
+            if observation is None:
                 pending = True
                 continue
             stamp = num2date(value, clock.units, calendar=getattr(clock, "calendar", "standard"))
-            stamp += timedelta(microseconds=500000)
-            row["time_utc"] = stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
-            rows.append((record, row))
+            stamp = (stamp + timedelta(microseconds=500000)).replace(microsecond=0)
+            if daily is None:
+                row = compare(history, index, weights, observation)
+                if row is None:
+                    pending = True
+                    continue
+                row["time_utc"] = stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+                rows.append((record, row))
+            else:
+                visible = samples_at(history["AODVISdn"], index)
+                if not np.isfinite(visible).any():
+                    pending = True
+                    continue
+                rows.append((record, summarize_window(stamp, weights, *observation, visible, grid)))
         return rows, pending
 
 
-def monitor(attempt, watch, interval):
+def monitor(attempt, watch, interval, daily=None):
     run_dir = attempt / "run"
     submission = read_json(attempt / "submission.json", {})
     progress(f"CAM7 job {submission.get('job_id', 'pending')} AOD history at {run_dir}")
-    writer = csv.DictWriter(sys.stdout, fieldnames=COLUMNS)
-    writer.writeheader()
-    sys.stdout.flush()
+    if daily is None:
+        writer = csv.DictWriter(sys.stdout, fieldnames=COLUMNS)
+        writer.writeheader()
+        sys.stdout.flush()
     seen, scanned = set(), {}
     while True:
         emitted, pending = 0, []
@@ -132,7 +155,7 @@ def monitor(attempt, watch, interval):
                 stamp = file_stamp(path.stat())
                 if scanned.get(path) == stamp:
                     continue
-                rows, incomplete = read_samples(path, seen)
+                rows, incomplete = read_samples(path, seen, daily)
                 if stamp != file_stamp(path.stat()):
                     pending.append(f"{path.name} is changing")
                     continue
@@ -144,18 +167,30 @@ def monitor(attempt, watch, interval):
             else:
                 scanned[path] = stamp
             for record, row in rows:
-                writer.writerow({key: f"{value:.8g}" if isinstance(value, float) else value
-                                 for key, value in row.items()})
+                if daily is None:
+                    writer.writerow({key: f"{value:.8g}" if isinstance(value, float) else value
+                                     for key, value in row.items()})
+                else:
+                    daily.add(row)
                 seen.add(record)
                 emitted += 1
+        displayed = emitted
+        partial_days = False
+        if daily is not None:
+            previous = len(daily.reported)
+            daily.show_new()
+            displayed = len(daily.reported) - previous
+            partial_days = not daily.reported or len(daily.days) != len(daily.reported)
         sys.stdout.flush()
         worker = read_json(attempt / "worker.json", {})
         state = worker.get("state", "awaiting worker")
-        if not emitted or pending or state in {"passed", "failed"}:
+        if not displayed or pending or state in {"passed", "failed"}:
             detail = f". Pending history {pending[0]}" if pending else ""
-            progress(f"{timestamp()} Worker {state}. {len(seen)} AOD samples reported{detail}")
+            count = (f"{len(seen)} AOD samples reported" if daily is None else
+                     f"{len(daily.reported)} complete days from {len(seen)} three-hour samples")
+            progress(f"{timestamp()} Worker {state}. {count}{detail}")
         if not watch or state in {"passed", "failed"}:
-            return int(state == "failed" or (state == "passed" and (not seen or bool(pending))))
+            return int(state == "failed" or (state == "passed" and (not seen or pending or partial_days)))
         time.sleep(interval)
 
 
@@ -166,10 +201,21 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, help="AMI deployment root")
     parser.add_argument("--watch", action="store_true", help="Report new records until the worker finishes")
     parser.add_argument("--interval", type=int, default=30, help="Watch interval in seconds (default: 30)")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--csv", action="store_true", help="Print the detailed three-hour CSV")
+    output.add_argument("--series", action="store_true", help="Print daily means without the maps")
+    parser.add_argument("--region", action="append", default=[],
+                        help="Region for the daily series. Repeat or use 'all' for the DAVINCI regions.")
     args = parser.parse_args(argv)
     if args.interval < 1 or (args.attempt is not None and not 1 <= args.attempt <= 999):
         parser.error("Use a positive interval and an attempt between 1 and 999.")
+    if args.csv and args.region:
+        parser.error("--region applies to the daily report.")
     try:
+        daily = None
+        if not args.csv:
+            from cam7_aod_daily import DailyReport, region_names
+            daily = DailyReport(region_names(args.region), maps=not args.series)
         user = pwd.getpwuid(os.getuid()).pw_name
         site = read_json(CONFIG / "sites.json")["ami"]
         root = args.root or Path(site["root"].format(user=user))
@@ -182,8 +228,8 @@ def main(argv=None):
                    else latest_attempt({"directory": work}))
         if attempt is None or not (attempt / "submission.json").is_file():
             raise DeploymentError(f"No submitted CAM7 attempt under {work}")
-        return monitor(attempt, args.watch, args.interval)
-    except (DeploymentError, OSError, ValueError) as error:
+        return monitor(attempt, args.watch, args.interval, daily)
+    except (DeploymentError, ImportError, OSError, ValueError, KeyError) as error:
         progress(f"CAM7 AOD monitor: {error}")
         return 1
     except KeyboardInterrupt:

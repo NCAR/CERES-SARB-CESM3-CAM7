@@ -75,6 +75,61 @@ class AodMonitorTests(unittest.TestCase):
             self.assertIn("incomplete AOD records", status.getvalue())
             self.assertIn("Worker passed. 2 AOD samples reported", status.getvalue())
 
+    @unittest.skipUnless(find_spec("sarb_aod"), "Requires the DAVINCI regions from sarb-aod")
+    def test_daily_terminal_report_has_complete_days_and_fits_80_columns(self):
+        import numpy as np
+        from netCDF4 import Dataset
+        from cam7_aod_daily import COLUMN_NAMES, DailyReport, region_names
+        import monitor_cam7_aod as monitor
+
+        with tempfile.TemporaryDirectory() as directory:
+            attempt = Path(directory)
+            run = attempt / "run"
+            run.mkdir()
+            atomic_json(attempt / "submission.json", {"job_id": "42"})
+            atomic_json(attempt / "worker.json", {"state": "running"})
+            history = run / "case.cam.h0i.2026-06-01-10800.nc"
+            with Dataset(history, "w") as data:
+                data.createDimension("time", None)
+                data.createDimension("lat", 2)
+                data.createDimension("lon", 3)
+                data.createVariable("lat", "f8", ("lat",))[:] = [-20, 30]
+                data.createVariable("lon", "f8", ("lon",))[:] = [0, 250, 110]
+                data.createVariable("gw", "f8", ("lat",))[:] = [1, 3]
+                clock = data.createVariable("time", "f8", ("time",))
+                clock.units = "days since 2026-06-01 00:00:00"
+                clock.calendar = "noleap"
+                clock[:] = np.arange(1, 10) / 8
+                fields = {
+                    "AODNDG_MASK": [[0, 0, 0], [0, 1, 1]],
+                    "AODNDG_OBS": [[-999, -999, -999], [-999, 0.79, 0.89]],
+                    "AODVISdn": [[0.2, 0.2, 0.2], [0.3, 0.78, 0.9]],
+                }
+                for name, values in fields.items():
+                    data.createVariable(name, "f8", ("time", "lat", "lon"))[:] = np.tile(values, (9, 1, 1))
+
+            report = DailyReport(region_names([]), maps=True)
+            output = StringIO()
+            with redirect_stdout(output), redirect_stderr(StringIO()):
+                self.assertEqual(monitor.monitor(attempt, watch=False, interval=1, daily=report), 0)
+            text = output.getvalue()
+            lines = text.splitlines()
+            self.assertIn("DAILY 550 nm AOD | REGION COLUMNS", text)
+            headers = [line.split()[2:] for line in lines if line.startswith("UTC day")]
+            self.assertEqual(headers, [[COLUMN_NAMES[name] for name in report.regions]] * 3)
+            self.assertEqual(report.reported, {"2026-06-01"})
+            self.assertIn(24, report.days["2026-06-01"])
+            self.assertEqual(set(report.days["2026-06-02"]), {3})
+            self.assertEqual(max(map(len, lines)), 77)
+            data_rows = [line.split() for line in lines
+                         if line.startswith("2026-06-01 ") and len(line.split()) == len(report.regions) + 1]
+            self.assertEqual([row[1] for row in data_rows], [".545", ".840", ".840"])
+            western_us = report.regions.index("western_us") + 1
+            self.assertEqual([row[western_us] for row in data_rows], [".780", ".790", ".780"])
+            self.assertIn("RMSE 0.0100  Coverage 50.0%", text)
+            self.assertIn(".78", text.rsplit("CAM7 AODVISdn", 1)[-1].split())
+            self.assertIn("Latitude and longitude labels are box centers in degrees.", text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -61,22 +61,31 @@ nudging diagnostics. The 3D spectral-band writer is disabled for this test.
 
 ### Monitor the 550 nm AOD comparison
 
-Run from the CAM7 checkout on AMI. The monitor reads the latest attempt's
-instantaneous history and prints one CSV row per available sample. Add
-`--watch` to follow new samples until the worker finishes.
+Run from the CAM7 checkout on AMI. The monitor uses eight three-hour samples
+per UTC day, from 03 UTC through the next midnight. It shows daily series
+for the globe and the twelve DAVINCI aerosol regions from `sarb_aod`.
+Each series has one column per region. Two 30 by 30 degree maps for the
+latest complete day use two decimals. The tables and maps fit within
+80 columns. Add `--watch` to follow new days until the worker finishes.
 
 ~~~bash
 ~/miniforge3/envs/sarb-aod/bin/python -Bu scripts/monitor_cam7_aod.py
 ~~~
 
-Use `--deployment` and `--attempt` to select a saved run. The comparison
-uses the VIIRS target CAM recorded on the same grid and at the same nudging
-step. Coverage counts cells eligible for nudging and their share of global
-area. Bias is model AOD minus the VIIRS target. The area-weighted bias and
-RMSE are reported before and after nudging on the same cells. The CSV also
-reports the `AODVISdn` comparison and the maximum absolute change in the
-part of column AOD excluded from scaling. If CAM is still writing a
-record, the monitor checks it again on the next watch interval.
+Use `--deployment` and `--attempt` to select a saved run. Use `--series`
+for time series alone. Repeat `--region` to select individual regions,
+such as `global` and `east_asia`.
+
+The whole-region table averages `AODVISdn` with a complete model field
+in each sample. The paired model and VIIRS means, bias, RMSE, and map values
+use the same available cells and times, weighted by CAM cell area. Coverage
+is the share of domain area and time included in the comparison. The VIIRS
+values are the targets CAM recorded at the nudging step.
+
+Use `--csv` for one row per three-hour sample, including before-and-after
+nudging errors and the maximum absolute change in the part of column AOD
+excluded from scaling. If CAM is still writing a record, the monitor
+checks it again on the next watch interval.
 
 ### Check AMI input coverage beyond June
 
