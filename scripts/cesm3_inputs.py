@@ -16,6 +16,13 @@ import xml.etree.ElementTree as ET
 from cesm3_output import progress, report_command, stream_command
 
 
+GDEX_INPUT_MIRROR = "https://osdf-data.gdex.ucar.edu/ncar/gdex/d651077/cesmdata/inputdata"
+GDEX_ALTERNATE_MIRRORS = (
+    "https://data.gdex.ucar.edu/d651077/cesmdata/inputdata",
+    "https://osdf-director.osg-htc.org/ncar/gdex/d651077/cesmdata/inputdata",
+)
+
+
 class DeploymentError(Exception):
     pass
 
@@ -131,11 +138,16 @@ def input_problem(path, expected_hash, ncdump, env, receipt):
 
 def input_mirrors(source):
     config = ET.parse(source / "ccs_config/config_inputdata.xml")
-    return [
+    mirrors = [
         address.rstrip("/") for server in config.findall("server")
         if not server.attrib and server.findtext("protocol") == "wget"
         if (address := server.findtext("address", "")).startswith("https://")
     ]
+    if GDEX_INPUT_MIRROR in mirrors:
+        # Both public routes serve the same GDEX dataset if the configured origin is unavailable.
+        index = mirrors.index(GDEX_INPUT_MIRROR)
+        mirrors[index:index] = GDEX_ALTERNATE_MIRRORS
+    return list(dict.fromkeys(mirrors))
 
 
 def download_command(output, url):

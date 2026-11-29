@@ -64,10 +64,12 @@ read-only cache. An optional `--checksums FILE` accepts a `sha256sum` manifest
 whose paths are relative to the cache root.
 
 Input staging uses CIME's generated `Buildconf/*.input_data_list` files and
-the HTTPS mirrors configured by the pinned CESM checkout, including NCAR
-GDEX. Each missing stock file is downloaded beside its destination and moved
-into place after verification. Transfers preserve the cache layout so it can
-be seeded from a verified copy if the target host lacks HTTPS access. A build
+the HTTPS mirrors configured by the pinned CESM checkout. For NCAR GDEX
+dataset `d651077`, the driver tries the direct GDEX HTTPS endpoint and the
+public OSDF director before falling back to the configured GDEX origin.
+Each missing stock file is downloaded beside its destination and moved into
+place after verification. Transfers preserve the cache layout so it can be
+seeded from a verified copy if the target host lacks HTTPS access. A build
 uses an existing source tree selected by `--source`, or clones its own pinned
 checkout and initializes required components with `git-fleximod`. Source
 staging also fetches the yaml-cpp revision required by TUV-x. To use a
