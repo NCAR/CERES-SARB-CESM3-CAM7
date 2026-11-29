@@ -35,6 +35,12 @@ class Cam7RunTests(unittest.TestCase):
             self.assertIn(value, nl)
         windows = run.observation_windows(config)
         self.assertEqual((len(windows["VIIRS"]), len(windows["ERA5"])), (242, 241))
+        viirs_root = Path("/CERES/sarb") / config["user"] / "VIIRS"
+        self.assertEqual(config["aod"]["path"], f"{viirs_root}/")
+        self.assertEqual(windows["VIIRS"][1].relative_to(viirs_root).as_posix(),
+                         "2026/06/01/CER_AOD-3hr-f09_VIIRS-NOAA20.20260601.00000.nc")
+        self.assertEqual(windows["VIIRS"][-2].relative_to(viirs_root).as_posix(),
+                         "2026/06/30/CER_AOD-3hr-f09_VIIRS-NOAA20.20260630.75600.nc")
         self.assertIn("/2026/05/31/", str(windows["VIIRS"][0]))
         self.assertTrue(windows["VIIRS"][0].name.endswith(".20260531.75600.nc"))
         self.assertTrue(windows["VIIRS"][-1].name.endswith(".20260701.00000.nc"))
@@ -43,6 +49,17 @@ class Cam7RunTests(unittest.TestCase):
                          "2026/06/ERA5_fv09.cam7.i.2026-06-01-00000.nc")
         self.assertEqual(windows["ERA5"][-1].relative_to(era5_root).as_posix(),
                          "2026/07/ERA5_fv09.cam7.i.2026-07-01-00000.nc")
+
+    def test_run_accepts_legacy_and_ceres_viirs_path_overrides(self):
+        args = ["plan", "--viirs-dir", str(self.root)]
+        legacy = deploy.settings(deploy.parse_args(args, experiment=True))
+        self.assertEqual(legacy["aod"]["path"], f"{self.root}/")
+        self.assertEqual(legacy["aod"]["template"], "%y/%m/%d/MODIS_VIIRS_AOD_3hr_f09.%y%m%d.%s.nc")
+
+        template = "%y/%m/%d/CER_AOD-3hr-f09_VIIRS-NOAA20.%y%m%d.%s.nc"
+        ceres = deploy.settings(deploy.parse_args([*args, "--aod-obs-template", template], experiment=True))
+        self.assertEqual(ceres["aod"]["path"], f"{self.root}/")
+        self.assertEqual(ceres["aod"]["template"], template)
 
     def test_run_requests_column_aod_with_band_output_disabled(self):
         namelist = deploy.managed_namelists(self.config)["user_nl_cam"]

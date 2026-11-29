@@ -132,8 +132,9 @@ def settings(args):
         start = args.start_date or date.fromisoformat(experiment_run.START_DATE if args.experiment else AOD_START_DATE)
         if args.experiment:
             intended_inputs = experiment_run.AMI_INPUTS
-            default_observations = intended_inputs / "MODIS_VIIRS/grids" / f"viirs_noaa20_c2_l2_{start.year}_f09_3hr_gls_rho05"
-            default_template = experiment_run.VIIRS_TEMPLATE
+            default_observations = Path("/CERES/sarb") / username / "VIIRS"
+            default_template = (experiment_run.AMI_VIIRS_TEMPLATE if args.aod_obs_path is None
+                                else experiment_run.VIIRS_TEMPLATE)
             end = args.end_date or date.fromisoformat(experiment_run.END_DATE)
             if end < start or end.year != start.year or (end.month, end.day) == (2, 29) or end == date.max:
                 raise DeploymentError("The run dates must span an inclusive interval within one no-leap QFED year")
