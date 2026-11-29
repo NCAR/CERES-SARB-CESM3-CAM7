@@ -106,19 +106,21 @@ class DeploymentTests(unittest.TestCase):
         modules = list(deploy.git_modules(self.root, os.environ.copy()))
         self.assertEqual(modules, [{"path": "libraries/Optional", "fxtag": "v1", "fxrequired": "ToplevelOptional"}])
 
-    def test_gdex_alternates_precede_the_configured_origin(self):
+    def test_gdex_prefers_osdf_cache_and_keeps_direct_mirrors(self):
+        director = "https://osdf-director.osg-htc.org/ncar/gdex/d651077/cesmdata/inputdata"
+        direct = "https://data.gdex.ucar.edu/d651077/cesmdata/inputdata"
         config = self.root / "ccs_config/config_inputdata.xml"
         config.parent.mkdir()
         config.write_text(
             "<config_inputdata>"
             f"<server><protocol>wget</protocol><address>{inputs.GDEX_INPUT_MIRROR}/</address></server>"
-            f"<server><protocol>wget</protocol><address>{inputs.GDEX_ALTERNATE_MIRRORS[0]}/</address></server>"
+            f"<server><protocol>wget</protocol><address>{direct}/</address></server>"
             "<server><protocol>wget</protocol><address>https://ftp.cgd.ucar.edu/cesm/inputdata/</address></server>"
             '<server CLM_USRDAT_NAME="NEON"><protocol>wget</protocol><address>https://neon/</address></server>'
             "</config_inputdata>"
         )
         self.assertEqual(inputs.input_mirrors(self.root), [
-            *inputs.GDEX_ALTERNATE_MIRRORS, inputs.GDEX_INPUT_MIRROR, "https://ftp.cgd.ucar.edu/cesm/inputdata",
+            director, direct, inputs.GDEX_INPUT_MIRROR, "https://ftp.cgd.ucar.edu/cesm/inputdata",
         ])
 
     def test_download_is_published_after_validation_and_reused(self):

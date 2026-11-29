@@ -18,8 +18,8 @@ from cesm3_output import progress, report_command, stream_command
 
 GDEX_INPUT_MIRROR = "https://osdf-data.gdex.ucar.edu/ncar/gdex/d651077/cesmdata/inputdata"
 GDEX_ALTERNATE_MIRRORS = (
-    "https://data.gdex.ucar.edu/d651077/cesmdata/inputdata",
     "https://osdf-director.osg-htc.org/ncar/gdex/d651077/cesmdata/inputdata",
+    "https://data.gdex.ucar.edu/d651077/cesmdata/inputdata",
 )
 
 
@@ -151,7 +151,7 @@ def input_mirrors(source):
 
 
 def download_command(output, url):
-    return ["curl", "--fail", "--progress-bar", "--show-error", "--location", "--retry", "2",
+    return ["curl", "--fail", "--show-error", "--location", "--retry", "2",
             "--connect-timeout", "20", "--speed-time", "90", "--speed-limit", "1024",
             "--proto", "=https", "--proto-redir", "=https", "--output", output, url]
 
