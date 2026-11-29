@@ -106,15 +106,18 @@ def settings(args):
     hostname = socket.getfqdn()
     sites = read_json(CONFIG / "sites.json")
     machine = args.machine or detect_machine(sites, hostname)
-    site = {**sites[machine], "queue": args.queue or sites[machine]["queue"], "walltime": args.walltime}
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", site["queue"]):
+    site = {**sites[machine], "queue": args.queue or sites[machine]["queue"],
+            "walltime": args.walltime or ("24:00:00" if args.experiment else "01:00:00")}
+    queue_name = r"[a-zA-Z0-9][a-zA-Z0-9_.-]*"
+    queue_pattern = rf"{queue_name}(?:@{queue_name})?" if site["scheduler"] == "gridengine" else queue_name
+    if not re.fullmatch(queue_pattern, site["queue"]):
         raise DeploymentError(f"Invalid queue name: {site['queue']}")
     walltime = re.fullmatch(r"(\d{2}):([0-5]\d):([0-5]\d)", site["walltime"])
     if not walltime:
         raise DeploymentError("Walltime must use HH:MM:SS")
     h, m, s = (int(value) for value in walltime.groups())
     seconds = 3600 * h + 60 * m + s
-    if seconds == 0 or (site["queue"] in {"short.q", "K4-debug"} and seconds > 7200):
+    if seconds == 0 or (site["queue"].split("@", 1)[0] in {"short.q", "K4-debug"} and seconds > 7200):
         raise DeploymentError(f"Walltime is outside the usable range for {site['queue']}")
     root = absolute_path(args.root or site["root"].format(user=username))
     conda = args.conda or os.environ.get("CONDA_EXE") or shutil.which("conda")
@@ -825,8 +828,8 @@ def parse_args(argv, *, experiment=False):
     parser.add_argument("--checksums", type=Path, help="SHA-256 list with paths relative to DIN_LOC_ROOT")
     parser.add_argument("--queue", help="Override the machine's default queue")
     walltime = "24:00:00" if experiment else "01:00:00"
-    parser.add_argument("--walltime", default=walltime, help=f"Job walltime (default {walltime})")
-    parser.add_argument("--deployment", help="Inspect a specific deployment key with status")
+    parser.add_argument("--walltime", help=f"Job walltime (default {walltime})")
+    parser.add_argument("--deployment", help="Inspect or retry a saved deployment key")
     parser.add_argument("--retry", action="store_true", help="Submit a fresh attempt after a failed job")
     parser.add_argument("--wait", action="store_true", help="Poll a submitted job to completion")
     args = parser.parse_args(argv)
@@ -836,8 +839,9 @@ def parse_args(argv, *, experiment=False):
         parser.error("--ranks must be positive")
     if args.stock_smoke and (args.aod_obs_path or args.aod_obs_template or args.start_date):
         parser.error("AOD observation and start-date options require the f09 AOD case")
-    if args.deployment and (args.action != "status" or not re.fullmatch(r"[0-9a-f]{16}", args.deployment)):
-        parser.error("--deployment expects a 16-digit deployment key and the status action")
+    if args.deployment and (not re.fullmatch(r"[0-9a-f]{16}", args.deployment)
+                            or (args.action != "status" and not (args.action == "submit" and args.retry))):
+        parser.error("--deployment expects a 16-digit deployment key and status or submit --retry")
     if args.retry and args.action != "submit":
         parser.error("--retry requires submit")
     if args.wait and args.action not in ("status", "submit"):
@@ -867,15 +871,25 @@ def execute(argv, logs, *, experiment=False):
     progress(f"{timestamp()} {args.action} on {config['machine'].upper()} at {root}")
     progress(f"Acquiring deployment lock at {root / '.deploy.lock'}")
     with locked(root / ".deploy.lock"):
-        if args.action == "status":
+        if args.action == "status" or args.deployment:
             current = read_json(root / current_deployment_file(config), {})
             key = args.deployment or current.get("deployment")
             if not key:
                 raise DeploymentError(f"No recorded {config['machine']} deployment under {root}")
-            config = read_json(root / "deployments" / key / "deployment.json")
-            if config is None:
+            saved = read_json(root / "deployments" / key / "deployment.json")
+            if saved is None:
                 raise DeploymentError(f"Unknown deployment {key} under {root}")
-            result = status(config)
+            if args.action == "submit":
+                if saved["machine"] != config["machine"] or bool(saved.get("experiment")) != experiment:
+                    raise DeploymentError(f"Deployment {key} belongs to a different run or machine")
+                overrides = {name: config["site"][name] for name in ("queue", "walltime")
+                             if getattr(args, name) is not None}
+                saved["site"].update(overrides)
+                result = submit(saved, retry=True)
+                atomic_json(root / current_deployment_file(saved), {"deployment": key})
+            else:
+                result = status(saved)
+            config = saved
         else:
             prepare(args, config, build=args.action != "prepare")
             result = (submit(config, args.retry) if args.action == "submit" else

@@ -291,10 +291,20 @@ class DeploymentTests(unittest.TestCase):
         inputs.atomic_json(self.root / "submission.json", {"job_name": "example", "job_id": "321"})
         inputs.atomic_json(self.root / "worker.json", {"job_id": "321", "state": "passed"})
         qstat = "<job_info><queue_info/></job_info>"
-        qacct = "jobname example\nowner model\nfailed 0\nexit_status 0\n"
+        qacct = "jobname example  \nowner model  \nfailed 0\nexit_status 0\n"
         query = [subprocess.CompletedProcess([], 0, text, "") for text in (qstat, qacct)]
         with patch.object(batch.subprocess, "run", side_effect=query):
             self.assertEqual(batch.smoke_status(site, self.root, "model", {})["state"], "passed")
+
+    def test_grid_engine_accounting_lag_uses_failed_worker_receipt(self):
+        site = self.sites["ami"]
+        inputs.atomic_json(self.root / "submission.json", {"job_name": "example", "job_id": "321"})
+        inputs.atomic_json(self.root / "worker.json", {"job_id": "321", "state": "failed"})
+        query = [subprocess.CompletedProcess([], 0, text, "")
+                 for text in ("<job_info><queue_info/></job_info>", "accounting record unavailable\n")]
+        with patch.object(batch.subprocess, "run", side_effect=query):
+            result = batch.smoke_status(site, self.root, "model", {})
+        self.assertEqual((result["state"], result["scheduler"]), ("failed", "unavailable"))
 
     def test_ami_qrsh_uses_only_scheduler_assigned_hosts(self):
         qrsh = self.root / "bin/linux-x64/qrsh"

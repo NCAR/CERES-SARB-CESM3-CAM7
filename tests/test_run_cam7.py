@@ -211,3 +211,27 @@ class Cam7RunTests(unittest.TestCase):
         self.assertEqual(args[args.index("-pe") + 1:args.index("-pe") + 3], ["make", "48"])
         self.assertIn("Skipped ", stderr.getvalue())
         self.assertEqual(inputs.read_json(self.root / "attempts/001/submission.json")["job_id"], "12345")
+
+    def test_retry_saved_case_with_a_grid_engine_queue_instance(self):
+        key = self.config["key"]
+        work = self.root / "deployments" / key
+        work.mkdir(parents=True)
+        saved = {**self.config, "directory": str(work)}
+        saved["site"]["walltime"] = "12:00:00"
+        inputs.atomic_json(work / "deployment.json", saved)
+        queue = "scf.q@la2520-cn-grid-ami01-pi.cluster.net"
+        args = ["submit", "--retry", "--deployment", key, "--root", str(self.root), "--queue", queue]
+        with patch.object(deploy.platform, "system", return_value="Linux"), \
+                patch.object(deploy.platform, "machine", return_value="x86_64"), \
+                patch.object(deploy, "prepare") as prepare, \
+                patch.object(deploy, "submit", return_value={"state": "active"}) as submit, \
+                redirect_stderr(StringIO()), patch("sys.stdout", new_callable=StringIO):
+            self.assertEqual(deploy.main(args, experiment=True), 0)
+        prepare.assert_not_called()
+        submit.assert_called_once()
+        config = submit.call_args.args[0]
+        self.assertEqual(submit.call_args.kwargs, {"retry": True})
+        self.assertEqual(config["directory"], str(work))
+        self.assertEqual(config["site"]["queue"], queue)
+        self.assertEqual(config["site"]["walltime"], "12:00:00")
+        self.assertEqual(inputs.read_json(work / "deployment.json")["site"]["queue"], "scf.q")

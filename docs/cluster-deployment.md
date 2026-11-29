@@ -42,6 +42,11 @@ are under the printed deployment directory in attempts/001/run for the first
 attempt. The worker verifies that CAM applied VIIRS nudging and opened the
 ERA5 and QFED inputs.
 
+To retry a failed job with a verified build, use
+`submit --retry --deployment DEPLOYMENT_KEY`. This reuses the saved case.
+On AMI, `--queue scf.q@COMPUTE_HOST` requests a single queue instance for
+the retry. Choose a host with enough slots for the saved MPI allocation.
+
 Test history has three-hour column AOD at 550, 350, and 1020 nm and 550 nm
 absorption AOD. CAM saves both daytime and day/night fields alongside the AOD
 nudging diagnostics. The 3D spectral-band writer is disabled for this test.

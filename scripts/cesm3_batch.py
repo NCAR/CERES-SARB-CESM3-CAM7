@@ -78,7 +78,10 @@ def scheduler_outcome(site, job_id, job_name, user, env):
     result = subprocess.run(["qacct", "-j", job_id, "-o", user], capture_output=True, text=True, env=env)
     if result.returncode:
         return "unavailable", None
-    fields = dict(line.split(maxsplit=1) for line in result.stdout.splitlines() if len(line.split(maxsplit=1)) == 2)
+    rows = (line.strip().split(maxsplit=1) for line in result.stdout.splitlines())
+    fields = dict(row for row in rows if len(row) == 2)
+    if not fields.get("jobname") or not fields.get("owner"):
+        return "unavailable", None
     if fields.get("jobname") != job_name or fields.get("owner") != user:
         raise DeploymentError(f"Grid Engine job {job_id} does not belong to {user}/{job_name}")
     if "failed" in fields and "exit_status" in fields:
