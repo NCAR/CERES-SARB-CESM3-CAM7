@@ -19,7 +19,7 @@ START_DATE = "2026-06-01"
 END_DATE = "2026-06-30"
 AMI_INPUTS = Path("/CERES/sarb/aviudezm")
 VIIRS_TEMPLATE = "%y/%m/%d/MODIS_VIIRS_AOD_3hr_f09.%y%m%d.%s.nc"
-ERA5_TEMPLATE = "%y/%m/ERA5_fv09_3hr/ERA5_fv09.cam7.i.%y-%m-%d-%s.nc"
+ERA5_TEMPLATE = "%y/%m/ERA5_fv09.cam7.i.%y-%m-%d-%s.nc"
 ERA5_LEVELS = 32  # F2000dev in the pinned CAM checkout
 EXPERIMENT_FIELDS = (
     "AODVIS", "AODVISdn", "AODUV", "AODUVdn", "AODNIR", "AODNIRdn", "AODABS", "AODABSdn",

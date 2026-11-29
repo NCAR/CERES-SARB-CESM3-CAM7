@@ -19,9 +19,10 @@ Add --create-env if the build or tools Conda environment needs to be installed.
 Use --help for date, input path, and scheduler options.
 
 The initial input paths are from the June 2026 launchers and live under
-/CERES/sarb/aviudezm. The driver requires all June VIIRS windows and ERA5
-analyses through July 1 at 00 UTC. It checks the May 31 at 21 UTC and July 1
-at 00 UTC VIIRS windows when present. CAM uses valid adjacent June
+/CERES/sarb/aviudezm. The ERA5 files are directly in the year and month
+directories under ERA5_fv09_from_NCL. The driver requires all June VIIRS
+windows and ERA5 analyses through July 1 at 00 UTC. It checks the May 31
+21 UTC and July 1 00 UTC VIIRS windows when present. CAM uses valid adjacent June
 retrievals when either of those VIIRS windows is absent. The driver replaces
 matching surface fire emission entries with QFED, retaining the stock
 anthropogenic and elevated emissions and any fire sources without a matching

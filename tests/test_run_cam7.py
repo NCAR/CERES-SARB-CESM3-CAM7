@@ -38,8 +38,11 @@ class Cam7RunTests(unittest.TestCase):
         self.assertIn("/2026/05/31/", str(windows["VIIRS"][0]))
         self.assertTrue(windows["VIIRS"][0].name.endswith(".20260531.75600.nc"))
         self.assertTrue(windows["VIIRS"][-1].name.endswith(".20260701.00000.nc"))
-        self.assertTrue(windows["ERA5"][0].name.endswith(".2026-06-01-00000.nc"))
-        self.assertTrue(windows["ERA5"][-1].name.endswith(".2026-07-01-00000.nc"))
+        era5_root = Path(config["experiment"]["era5_path"])
+        self.assertEqual(windows["ERA5"][0].relative_to(era5_root).as_posix(),
+                         "2026/06/ERA5_fv09.cam7.i.2026-06-01-00000.nc")
+        self.assertEqual(windows["ERA5"][-1].relative_to(era5_root).as_posix(),
+                         "2026/07/ERA5_fv09.cam7.i.2026-07-01-00000.nc")
 
     def test_run_requests_column_aod_with_band_output_disabled(self):
         namelist = deploy.managed_namelists(self.config)["user_nl_cam"]
