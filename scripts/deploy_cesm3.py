@@ -543,6 +543,13 @@ def prepare_case(config, env, log):
             if experiment_run.namelist_value(default_cam, name) != experiment_run.namelist_value(generated_cam, name):
                 raise DeploymentError(f"The QFED configuration changed the compset default for {name} in {atm_in}")
         progress(f"Verified the QFED replacements and default CAM forcing in {atm_in}")
+        for name, value in (("aod_optics_on", ".false."), ("empty_htapes", ".true.")):
+            if experiment_run.namelist_value(generated_cam, name).lower() != value:
+                raise DeploymentError(f"Expected {name} = {value} in {atm_in}")
+        fields = re.findall(r"'([^']+)'", experiment_run.namelist_value(generated_cam, "fincl1"))
+        if fields != ["PS", *AOD_FIELDS, *experiment_run.EXPERIMENT_FIELDS]:
+            raise DeploymentError(f"Unexpected test history field list in {atm_in}")
+        progress(f"Verified the column AOD history and disabled 3D band writer in {atm_in}")
     for name, value in namelists.items():
         if (case / name).read_text() != value:
             raise DeploymentError(f"Managed namelist changed: {case / name}")

@@ -21,7 +21,10 @@ AMI_INPUTS = Path("/CERES/sarb/aviudezm")
 VIIRS_TEMPLATE = "%y/%m/%d/MODIS_VIIRS_AOD_3hr_f09.%y%m%d.%s.nc"
 ERA5_TEMPLATE = "%y/%m/ERA5_fv09_3hr/ERA5_fv09.cam7.i.%y-%m-%d-%s.nc"
 ERA5_LEVELS = 32  # F2000dev in the pinned CAM checkout
-EXPERIMENT_FIELDS = ("AODVISdn", "AODNDG_MODEL_PRE", "AODNDG_MODEL_POST")
+EXPERIMENT_FIELDS = (
+    "AODVIS", "AODVISdn", "AODUV", "AODUVdn", "AODNIR", "AODNIRdn", "AODABS", "AODABSdn",
+    "AODNDG_MODEL_PRE", "AODNDG_MODEL_POST",
+)
 WINDOW_SECONDS = 86400 // AOD_TIMES_PER_DAY
 AEROSOL_QFED = {"pom_a4", "SO2", "so4_a1"}
 
@@ -48,6 +51,7 @@ def run_namelist(config, aod_fields):
     fields = ", ".join(f"'{name}'" for name in ("PS", *aod_fields, *EXPERIMENT_FIELDS))
     return (
         "aod_nudge_on = .true.\naod_tropo_only = .true.\naod_diag_on = .true.\n"
+        "aod_optics_on = .false.\n"
         f"aod_obs_path = '{aod['path']}'\naod_obs_template = '{aod['template']}'\n"
         f"aod_times_per_day = {AOD_TIMES_PER_DAY}\n"
         f"aod_beg_ymd = {start:%Y%m%d}\naod_end_ymd = {end:%Y%m%d}\n"

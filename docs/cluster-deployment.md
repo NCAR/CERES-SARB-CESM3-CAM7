@@ -36,6 +36,10 @@ are under the printed deployment directory in attempts/001/run for the first
 attempt. The worker verifies that CAM applied VIIRS nudging and opened the
 ERA5 and QFED inputs.
 
+Test history has three-hour column AOD at 550, 350, and 1020 nm and 550 nm
+absorption AOD. CAM saves both daytime and day/night fields alongside the AOD
+nudging diagnostics. The 3D spectral-band writer is disabled for this test.
+
 ## Smoke deployment
 
 The driver uses CESM `cesm3_0_beta08` at `8ce857e8ba55` with CAM `cam6_4_161`

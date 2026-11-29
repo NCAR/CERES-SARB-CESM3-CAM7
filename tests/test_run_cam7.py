@@ -41,6 +41,16 @@ class Cam7RunTests(unittest.TestCase):
         self.assertTrue(windows["ERA5"][0].name.endswith(".2026-06-01-00000.nc"))
         self.assertTrue(windows["ERA5"][-1].name.endswith(".2026-07-01-00000.nc"))
 
+    def test_run_requests_column_aod_with_band_output_disabled(self):
+        namelist = deploy.managed_namelists(self.config)["user_nl_cam"]
+        self.assertEqual(run.namelist_value(namelist, "aod_optics_on"), ".false.")
+        self.assertEqual(run.namelist_value(namelist, "empty_htapes"), ".true.")
+        fields = [value.strip().strip("'") for value in run.namelist_value(namelist, "fincl1").split(",")]
+        self.assertEqual(fields, ["PS", *deploy.AOD_FIELDS,
+                                  "AODVIS", "AODVISdn", "AODUV", "AODUVdn",
+                                  "AODNIR", "AODNIRdn", "AODABS", "AODABSdn",
+                                  "AODNDG_MODEL_PRE", "AODNDG_MODEL_POST"])
+
     def stock(self):
         def entry(target, species, category, scale=""):
             return f"{target} -> {scale}/inputs/emissions-cmip6_{species}_{category}_surface_2000climo.nc"
