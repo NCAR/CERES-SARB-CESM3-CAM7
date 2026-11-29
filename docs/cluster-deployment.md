@@ -59,6 +59,25 @@ Test history has three-hour column AOD at 550, 350, and 1020 nm and 550 nm
 absorption AOD. CAM saves both daytime and day/night fields alongside the AOD
 nudging diagnostics. The 3D spectral-band writer is disabled for this test.
 
+### Monitor the 550 nm AOD comparison
+
+Run from the CAM7 checkout on AMI. The monitor reads the latest attempt's
+instantaneous history and prints one CSV row per available sample. Add
+`--watch` to follow new samples until the worker finishes.
+
+~~~bash
+~/miniforge3/envs/sarb-aod/bin/python -Bu scripts/monitor_cam7_aod.py
+~~~
+
+Use `--deployment` and `--attempt` to select a saved run. The comparison
+uses the VIIRS target CAM recorded on the same grid and at the same nudging
+step. Coverage counts cells eligible for nudging and their share of global
+area. Bias is model AOD minus the VIIRS target. The area-weighted bias and
+RMSE are reported before and after nudging on the same cells. The CSV also
+reports the `AODVISdn` comparison and the maximum absolute change in the
+part of column AOD excluded from scaling. If CAM is still writing a
+record, the monitor checks it again on the next watch interval.
+
 ### Check AMI input coverage beyond June
 
 Run from the CAM7 checkout on AMI using the VIIRS processing environment.
