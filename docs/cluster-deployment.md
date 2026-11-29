@@ -47,6 +47,14 @@ To retry a failed job with a verified build, use
 On AMI, `--queue scf.q@COMPUTE_HOST` requests a single queue instance for
 the retry. Choose a host with enough slots for the saved MPI allocation.
 
+Changing observation paths, dates, or scheduler options can create a new
+case with distinct run receipts. The driver reuses an existing verified
+executable and MPI probe when the source, toolchain, CIME build settings,
+processor layout, and build inputs match. It verifies the copied binaries
+and their runtime links before submitting the new case. During compilation,
+the terminal and build log report elapsed time and the latest component
+log's size and age every 30 seconds.
+
 Test history has three-hour column AOD at 550, 350, and 1020 nm and 550 nm
 absorption AOD. CAM saves both daytime and day/night fields alongside the AOD
 nudging diagnostics. The 3D spectral-band writer is disabled for this test.

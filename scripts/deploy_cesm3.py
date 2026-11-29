@@ -16,7 +16,9 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 
 from cesm3_batch import (
     allocation, scheduler_environment, smoke_status, submission_command, valid_job_id,
@@ -61,13 +63,13 @@ NAMELISTS = {
 }
 
 
-def run(command, *, cwd=None, env=None, log=None, capture=False, check=True):
+def run(command, *, cwd=None, env=None, log=None, capture=False, check=True, heartbeat=None):
     command = [str(arg) for arg in command]
     if capture:
         return subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True, check=check)
     with (log.open("a", encoding="utf-8", errors="backslashreplace") if log is not None else nullcontext()) as file:
         stream = Tee(sys.stderr, file) if file is not None else sys.stderr
-        returncode = stream_command(command, cwd=cwd, env=env, stream=stream)
+        returncode = stream_command(command, cwd=cwd, env=env, stream=stream, heartbeat=heartbeat)
     result = subprocess.CompletedProcess(command, returncode)
     if result.returncode and check:
         if log is not None:
@@ -453,8 +455,9 @@ def write_configuration(config):
         shutil.copy2(SCRIPTS / file, runtime / file)
 
 
-def case_cmd(config, *command, env, log=None, capture=False, check=True):
-    return run(command, cwd=Path(config["directory"]) / "case", env=env, log=log, capture=capture, check=check)
+def case_cmd(config, *command, env, log=None, capture=False, check=True, heartbeat=None):
+    return run(command, cwd=Path(config["directory"]) / "case", env=env, log=log, capture=capture,
+               check=check, heartbeat=heartbeat)
 
 
 def case_value(config, name, env):
@@ -583,6 +586,106 @@ def prepare_case(config, env, log):
     return inputs
 
 
+def build_activity(directory, started):
+    elapsed = int(time.monotonic() - started)
+    message = f"CIME build running for {elapsed // 60}m {elapsed % 60:02d}s"
+    recent = []
+    for file in directory.glob("*.bldlog.*"):
+        try:
+            info = file.stat()
+            recent.append((info.st_mtime, file.name, info.st_size))
+        except OSError:
+            continue
+    if not recent:
+        return f"{message}. Waiting for a component log in {directory}"
+    updated, filename, size = max(recent)
+    age = max(0, int(time.time() - updated))
+    return f"{message}. Latest component log {filename}, {size:,} bytes, updated {age}s ago"
+
+
+BUILD_EXECUTABLES = {"cesm_sha256": "bld/cesm.exe", "probe_sha256": "mpi-io-probe"}
+CIME_BUILD_STATE = {"BUILD_COMPLETE", "BUILD_STATUS", "SMP_BUILD", "SMP_VALUE", "NINST_BUILD", "NINST_VALUE"}
+
+
+def build_settings(work, *, verified=False):
+    """Compare compile inputs separately from the date, data paths and submission settings."""
+    provenance = read_json(work / "provenance.json")
+    if provenance is None:
+        return None
+    config = provenance["configuration"]
+    fields = ("machine", "source", "yaml_cpp", "inputdata", "build_prefix", "tools_prefix",
+              "cesm_commit", "compset", "grid", "ranks", "build_jobs")
+    assets = {path: sha for path, sha in provenance["configuration_sha256"].items()
+              if not (Path(path).parent.name == "scripts" and Path(path).suffix == ".py")}
+    case = work / "case"
+    xml_root = case / "LockedFiles" if verified else case
+    xml_inputs, build_state = {}, {}
+    for filename in ("env_build.xml", "env_mach_pes.xml"):
+        original = (xml_root / filename).read_text()
+        if verified and original != (case / filename).read_text():
+            return None
+        xml = ET.fromstring(original.replace(str(work), "@DEPLOYMENT@"))
+        entries = []
+        for entry in xml.iter("entry"):
+            if entry.get("id") in CIME_BUILD_STATE:
+                build_state[entry.get("id")] = entry.get("value", entry.findtext("value"))
+            else:
+                entries.append([(node.tag, node.attrib, (node.text or "").strip()) for node in entry.iter()])
+        xml_inputs[filename] = entries
+    # PIO can change component file types during the build. Only adopt an
+    # executable when the new case selects the file types it supported.
+    xml_run = ET.parse(case / "env_run.xml")
+    pio = [[(node.attrib, (node.text or "").strip()) for node in entry.iter("value")]
+           + [entry.attrib] for entry in xml_run.iter("entry") if entry.get("id", "").endswith("PIO_TYPENAME")]
+    macros = [work / "dependencies.cmake", *(work / "machine").rglob("*.cmake"),
+              *(case / "cmake_macros").rglob("*.cmake")]
+    cmake = {str(path.relative_to(work)): path.read_text().replace(str(work), "@DEPLOYMENT@") for path in macros}
+    source_mods = {str(path.relative_to(case)): digest(path) for path in (case / "SourceMods").rglob("*")
+                   if path.is_file()}
+    inputs = (tuple(config[name] for name in fields), bool(config["aod"]), bool(config.get("experiment")),
+              provenance["revisions"], provenance["packages"], assets, xml_inputs, pio, cmake, source_mods)
+    return inputs, build_state
+
+
+def compatible_build(work):
+    try:
+        current = build_settings(work)
+    except (OSError, ValueError, KeyError, ET.ParseError) as error:
+        progress(f"Could not compare this case for build reuse ({error})")
+        return None
+    if current is None:
+        return None
+    for receipt in sorted(work.parent.glob("*/build.json")):
+        donor = receipt.parent
+        if donor == work:
+            continue
+        try:
+            saved = build_settings(donor, verified=True)
+            if saved is None or saved[0] != current[0] or str(saved[1].get("BUILD_COMPLETE")).upper() != "TRUE":
+                continue
+            if str(donor) in (donor / "cesm.ldd.txt").read_text():
+                continue
+            verify_build({"directory": donor})
+        except (DeploymentError, OSError, ValueError, KeyError, ET.ParseError):
+            continue
+        return donor, saved[1], read_json(receipt)
+    return None
+
+
+def copy_verified_build(work, donor, receipt):
+    with tempfile.TemporaryDirectory(dir=work) as directory:
+        temporary = Path(directory)
+        for key, relative in BUILD_EXECUTABLES.items():
+            copied = temporary / Path(relative).name
+            shutil.copy2(donor / relative, copied)
+            if digest(copied) != receipt[key]:
+                raise DeploymentError(f"Verified build changed while copying {donor / relative}")
+        for relative in BUILD_EXECUTABLES.values():
+            destination = work / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            (temporary / destination.name).replace(destination)
+
+
 def build_case(config, env, log):
     work = Path(config["directory"])
     case = work / "case"
@@ -603,15 +706,27 @@ def build_case(config, env, log):
         report_command(check_links, skip_reason=reason)
         return
 
-    progress(f"Preparing the CAM7 build in {work / 'bld'} (build log {log})")
-    run(compile_probe, env=env, log=log)
-    if case_value(config, "BUILD_COMPLETE", env) == "TRUE":
-        report_command(compile_case, cwd=case, skip_reason="CIME already marks the build complete")
+    reused = compatible_build(work)
+    build_record = {}
+    if reused:
+        donor, state, original = reused
+        copy_verified_build(work, donor, original)
+        reason = f"compatible verified build at {donor}"
+        report_command(compile_probe, skip_reason=reason)
+        report_command(compile_case, cwd=case, skip_reason=reason)
+        build_record["reused_from"] = str(donor)
     else:
-        case_cmd(config, *compile_case, env=env, log=log)
-    status = (case / "CaseStatus").read_text()
-    if not os.access(executable, os.X_OK) or "case.build success" not in status:
-        raise DeploymentError(f"CIME did not record a successful build of {executable}")
+        progress(f"Preparing the CAM7 build in {work / 'bld'} (build log {log})")
+        run(compile_probe, env=env, log=log)
+        if case_value(config, "BUILD_COMPLETE", env) == "TRUE":
+            report_command(compile_case, cwd=case, skip_reason="CIME already marks the build complete")
+        else:
+            started = time.monotonic()
+            case_cmd(config, *compile_case, env=env, log=log,
+                     heartbeat=lambda: build_activity(work / "bld", started))
+        status = (case / "CaseStatus").read_text()
+        if not os.access(executable, os.X_OK) or "case.build success" not in status:
+            raise DeploymentError(f"CIME did not record a successful build of {executable}")
     report_command(check_links)
     links = run(check_links, env=env, capture=True)
     (work / "cesm.ldd.txt").write_text(links.stdout + links.stderr)
@@ -621,14 +736,22 @@ def build_case(config, env, log):
         resolved = re.search(r"^\s*(lib(?:mpi|netcdf|netcdff|hdf5|pnetcdf|gfortran|stdc\+\+)[^\s]*)\s+=>\s+(\S+)", line)
         if resolved and not Path(resolved.group(2)).resolve().is_relative_to(prefix):
             raise DeploymentError(f"{resolved.group(1)} is linked outside {prefix}: {resolved.group(2)}")
-    atomic_json(receipt, {"built": timestamp(), "cesm_sha256": digest(executable), "probe_sha256": digest(probe)})
+    if reused:
+        # Mirror the pinned CIME post-build state and lock this case's XML.
+        settings = ",".join(f"{name}={value}" for name, value in sorted(state.items()) if value is not None)
+        case_cmd(config, "./xmlchange", settings, env=env, log=log)
+        shutil.copy2(case / "env_build.xml", case / "LockedFiles/env_build.xml")
+    build_record["built"] = timestamp()
+    build_record.update({key: digest(work / path) for key, path in BUILD_EXECUTABLES.items()})
+    atomic_json(receipt, build_record)
     progress(f"Verified {executable}, the MPI probe, and runtime library links")
 
 
 def verify_build(config):
     work = Path(config["directory"])
     receipt = read_json(work / "build.json", {})
-    for path, key in [(work / "bld/cesm.exe", "cesm_sha256"), (work / "mpi-io-probe", "probe_sha256")]:
+    for key, relative in BUILD_EXECUTABLES.items():
+        path = work / relative
         if not os.access(path, os.X_OK) or receipt.get(key) != digest(path):
             raise DeploymentError(f"Missing or changed verified executable: {path}")
 

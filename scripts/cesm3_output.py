@@ -1,13 +1,16 @@
 """Report deployment commands and mirror console output to a run log."""
 
+import codecs
 import contextlib
 from datetime import datetime, timezone
-from io import TextIOWrapper
+import locale
 import os
+import selectors
 import shlex
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def timestamp():
@@ -26,16 +29,27 @@ def report_command(command, *, cwd=None, skip_reason=None, stream=None):
     print(f"{timestamp()} {message}", file=sys.stderr if stream is None else stream, flush=True)
 
 
-def stream_command(command, *, cwd=None, env=None, stream=None):
+def stream_command(command, *, cwd=None, env=None, stream=None, heartbeat=None, interval=30):
     stream = sys.stderr if stream is None else stream
     report_command(command, cwd=cwd, stream=stream)
     env = {**(os.environ if env is None else env), "PYTHONUNBUFFERED": "1"}
-    with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
-        # Keep carriage returns so subprocess progress can update the same terminal line.
-        with TextIOWrapper(process.stdout, errors="replace", newline="") as output:
-            for line in output:
-                stream.write(line)
+    decoder = codecs.getincrementaldecoder(locale.getpreferredencoding(False))(errors="replace")
+    with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process, \
+            selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        update_at = time.monotonic() + interval
+        while True:
+            timeout = None if heartbeat is None else max(0, update_at - time.monotonic())
+            if selector.select(timeout):
+                chunk = os.read(process.stdout.fileno(), 65536)
+                # Keep carriage returns used by subprocess progress bars.
+                stream.write(decoder.decode(chunk, final=not chunk))
                 stream.flush()
+                if not chunk:
+                    break
+            if heartbeat is not None and time.monotonic() >= update_at:
+                print(f"{timestamp()} {heartbeat()}", file=stream, flush=True)
+                update_at = time.monotonic() + interval
     return process.returncode
 
 

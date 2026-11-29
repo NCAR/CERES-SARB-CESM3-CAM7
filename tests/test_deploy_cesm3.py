@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import cesm3_batch as batch
 import cesm3_cam as cam
 import cesm3_inputs as inputs
+from cesm3_output import Tee, stream_command
 import deploy_cesm3 as deploy
 
 
@@ -39,6 +40,30 @@ class DeploymentTests(unittest.TestCase):
         self.assertNotIn("aod_nudge_on", deploy.managed_namelists(stock)["user_nl_cam"])
         self.assertNotEqual(default["source"], stock["source"])
         self.assertEqual(default["inputdata"], stock["inputdata"])
+
+    def test_quiet_subprocess_reports_live_progress_to_terminal_and_log(self):
+        transcript = self.root / "transcript.log"
+        child = self.root / "quiet_build.py"
+        child.write_text(
+            "from pathlib import Path\n"
+            "import sys\n"
+            "import time\n"
+            "for _ in range(200):\n"
+            "    if 'still compiling' in Path(sys.argv[1]).read_text():\n"
+            "        break\n"
+            "    time.sleep(0.01)\n"
+            "else:\n"
+            "    raise SystemExit('no live heartbeat')\n"
+            "print('finished')\n"
+        )
+        console = StringIO()
+        with transcript.open("w") as log:
+            result = stream_command([sys.executable, child, transcript], stream=Tee(console, log),
+                                    heartbeat=lambda: "still compiling", interval=0.02)
+        self.assertEqual(result, 0)
+        self.assertIn("still compiling", console.getvalue())
+        self.assertIn("finished", console.getvalue())
+        self.assertEqual(console.getvalue(), transcript.read_text())
 
     def test_verifies_both_aod_schemas_and_bounding_windows(self):
         template = "%y/%m/%d/CER_AOD-3hr-f09_VIIRS-NOAA20.%y%m%d.%s.nc"
@@ -351,6 +376,68 @@ class DeploymentTests(unittest.TestCase):
         executable.write_bytes(b"changed")
         with self.assertRaisesRegex(inputs.DeploymentError, "changed verified executable"):
             deploy.build_case(config, {}, self.root / "build.log")
+
+    def test_reuse_verified_build_after_run_input_changes(self):
+        donor, work = (self.root / "deployments" / name for name in ("original", "new"))
+        prefix = self.root / "toolchain"
+        configs = {}
+        for directory, start, complete, smp in (
+                (donor, "2026-06-01", "TRUE", "a0i0"),
+                (work, "2026-07-01", "FALSE", "0")):
+            case = directory / "case"
+            locked = case / "LockedFiles"
+            locked.mkdir(parents=True)
+            config = deploy.settings(deploy.parse_args(
+                ["plan", "--root", str(self.root), "--build-prefix", str(prefix)], experiment=True))
+            config["directory"] = str(directory)
+            config["aod"].update(path=str(directory / "observations"), start_date=start)
+            config["steps"] = 30 if directory == donor else 31
+            configs[directory] = config
+            inputs.atomic_json(directory / "provenance.json", {
+                "configuration": config, "revisions": {"cam": "same"}, "packages": {"build": "same"},
+                "configuration_sha256": {"/repo/scripts/check_cam7_coverage.py": start},
+            })
+            build_xml = (
+                f'<file><entry id="EXEROOT" value="{directory / "bld"}"/>'
+                '<entry id="CAM_CONFIG_OPTS" value="-phys cam7"/>'
+                f'<entry id="BUILD_COMPLETE" value="{complete}"/>'
+                f'<entry id="SMP_BUILD" value="{smp}"/></file>'
+            )
+            for name, contents in (
+                    ("env_build.xml", build_xml),
+                    ("env_mach_pes.xml", '<file><entry id="NTASKS" value="48"/></file>'),
+                    ("env_run.xml", '<file><entry id="PIO_TYPENAME" value="pnetcdf"/></file>')):
+                (case / name).write_text(contents)
+                (locked / name).write_text(contents)
+            (directory / "dependencies.cmake").write_text(f"set(EXAMPLE {directory / 'dependency'})\n")
+        (donor / "bld").mkdir()
+        receipt = {}
+        for key, name in deploy.BUILD_EXECUTABLES.items():
+            path = donor / name
+            path.write_text(name)
+            path.chmod(0o755)
+            receipt[key] = inputs.digest(path)
+        inputs.atomic_json(donor / "build.json", receipt)
+        libraries = subprocess.CompletedProcess([], 0, "", "")
+        (donor / "cesm.ldd.txt").write_text(libraries.stdout)
+        self.assertEqual(deploy.compatible_build(work)[0], donor)
+
+        config = configs[work]
+        console = StringIO()
+        with patch.object(deploy, "run", return_value=libraries) as command, \
+                patch.object(deploy, "case_cmd") as case_command, redirect_stderr(console):
+            deploy.build_case(config, {}, work / "build.log")
+        command.assert_called_once()
+        self.assertEqual(command.call_args.args[0], ["ldd", work / "bld/cesm.exe"])
+        self.assertEqual(case_command.call_args.args[1:],
+                         ("./xmlchange", "BUILD_COMPLETE=TRUE,SMP_BUILD=a0i0"))
+        self.assertIn("Skipped", console.getvalue())
+        self.assertEqual(inputs.read_json(work / "build.json")["reused_from"], str(donor))
+        deploy.verify_build(config)
+
+        current_xml = work / "case/env_build.xml"
+        current_xml.write_text(current_xml.read_text().replace("-phys cam7", "-phys cam6"))
+        self.assertIsNone(deploy.compatible_build(work))
 
 
 if __name__ == "__main__":
