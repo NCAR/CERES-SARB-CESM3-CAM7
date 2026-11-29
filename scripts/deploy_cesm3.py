@@ -31,6 +31,7 @@ from cesm3_inputs import (
     stage_stock_inputs, stock_inventory, verify_compute_inputs,
 )
 from cesm3_output import Tee, deployment_log, progress, report_command, stream_command, timestamp
+import cesm3_run as experiment_run
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -93,6 +94,13 @@ def absolute_path(path):
     return resolved
 
 
+def observation_template(template, product):
+    if (not re.fullmatch(r"(?:[A-Za-z0-9/._+-]|%[ymds%])+", template)
+            or Path(template).is_absolute() or ".." in Path(template).parts):
+        raise DeploymentError(f"Use a relative {product} filename template with CAM's %y, %m, %d and %s placeholders")
+    return template
+
+
 def settings(args):
     username = pwd.getpwuid(os.getuid()).pw_name
     hostname = socket.getfqdn()
@@ -117,22 +125,31 @@ def settings(args):
     prefixes = conda.parent.parent / "envs"
     source_name = CESM_TAG
     aod = None
+    experiment = None
     if not args.stock_smoke:
         default_observations = root / "observations"
         default_template = AOD_TEMPLATE
-        if machine == "ami" and args.aod_obs_path is None:
+        start = args.start_date or date.fromisoformat(experiment_run.START_DATE if args.experiment else AOD_START_DATE)
+        if args.experiment:
+            intended_inputs = experiment_run.AMI_INPUTS
+            default_observations = intended_inputs / "MODIS_VIIRS/grids" / f"viirs_noaa20_c2_l2_{start.year}_f09_3hr_gls_rho05"
+            default_template = experiment_run.VIIRS_TEMPLATE
+            end = args.end_date or date.fromisoformat(experiment_run.END_DATE)
+            if end < start or end.year != start.year or (end.month, end.day) == (2, 29) or end == date.max:
+                raise DeploymentError("The run dates must span an inclusive interval within one no-leap QFED year")
+            era5_path = str(absolute_path(args.era5_dir or intended_inputs / "ERA5_fv09_from_NCL")).rstrip("/") + "/"
+            era5_template = observation_template(args.era5_template or experiment_run.ERA5_TEMPLATE, "ERA5")
+            if len(era5_template) > 80 or len(era5_path + observation_filename(era5_template, start, 0)) > 256:
+                raise DeploymentError("CAM allows 80 characters for the ERA5 template and 256 for the full filename")
+            experiment = {"end_date": end.isoformat(), "era5_path": era5_path, "era5_template": era5_template,
+                          "qfed_dir": str(absolute_path(args.qfed_dir or intended_inputs / f"emissions/qfed_v2.6/{start.year}"))}
+        elif machine == "ami" and args.aod_obs_path is None:
             default_observations = Path("/CERES/sarb") / username / "MODIS"
             default_template = AMI_AOD_TEMPLATE
-        template = args.aod_obs_template or default_template
-        if (
-            not re.fullmatch(r"(?:[A-Za-z0-9/._+-]|%[ymds%])+", template)
-            or Path(template).is_absolute() or ".." in Path(template).parts
-        ):
-            raise DeploymentError("Use a relative AOD filename template with CAM's %y, %m, %d and %s placeholders")
+        template = observation_template(args.aod_obs_template or default_template, "AOD")
         obs_path = str(absolute_path(args.aod_obs_path or default_observations)).rstrip("/") + "/"
-        start = args.start_date or date.fromisoformat(AOD_START_DATE)
         if (start.month, start.day) == (2, 29) or start == date.min:
-            raise DeploymentError("The AOD smoke start date and its preceding day must fit the no-leap calendar")
+            raise DeploymentError("The AOD start date and its preceding day must fit the no-leap calendar")
         if len(obs_path + observation_filename(template, start, 0)) > 256:
             raise DeploymentError("The full AOD observation filename must fit in CAM's 256-character path")
         aod = {"path": obs_path, "template": template, "start_date": start.isoformat(),
@@ -140,7 +157,7 @@ def settings(args):
         assets = [CONFIG / "patches" / CAM_PATCH, *overlay_assets()]
         fingerprint = hashlib.sha256("".join(digest(file) for file in assets).encode()).hexdigest()[:12]
         source_name = f"{CESM_TAG}-sarb-{fingerprint}"
-    return {
+    config = {
         "machine": machine, "site": site, "user": username, "hostname": hostname,
         "root": str(root), "conda": str(conda),
         "build_prefix": str(absolute_path(args.build_prefix or prefixes / "cesm3-build")),
@@ -152,6 +169,11 @@ def settings(args):
         "compset": AOD_COMPSET if aod else STOCK_COMPSET, "grid": AOD_GRID if aod else STOCK_GRID,
         "steps": STEPS, "cesm_tag": CESM_TAG, "cesm_commit": CESM_COMMIT,
     }
+    if experiment:
+        stop = experiment_run.noleap_neighbor(end, 1)
+        config.update({"experiment": experiment, "stop_option": "ndays",
+                       "steps": sum(1 for _ in experiment_run.run_days(start, stop)), "ranks": args.ranks})
+    return config
 
 
 def tool_environment(config, base=None):
@@ -423,7 +445,7 @@ def write_configuration(config):
     launcher.chmod(0o755)
     runtime = work / "runtime"
     runtime.mkdir(exist_ok=True)
-    for file in ("deploy_cesm3.py", "cesm3_batch.py", "cesm3_cam.py", "cesm3_inputs.py", "cesm3_output.py"):
+    for file in ("deploy_cesm3.py", "cesm3_batch.py", "cesm3_cam.py", "cesm3_inputs.py", "cesm3_output.py", "cesm3_run.py"):
         shutil.copy2(SCRIPTS / file, runtime / file)
 
 
@@ -439,6 +461,8 @@ def managed_namelists(config):
     aod = config.get("aod")
     if not aod:
         return NAMELISTS
+    if config.get("experiment"):
+        return {**NAMELISTS, "user_nl_cam": experiment_run.run_namelist(config, AOD_FIELDS)}
     fields = ", ".join(f"'{name}'" for name in ("PS", *AOD_FIELDS))
     initial = Path(config["inputdata"]) / AOD_INITIAL_FILE
     return {**NAMELISTS, "user_nl_cam": (
@@ -456,23 +480,29 @@ def prepare_case(config, env, log):
     configured = work / "case-ready.json"
     source = Path(config["source"])
     aod = config.get("aod")
+    experiment = config.get("experiment")
+    base_ready = work / "case-base.json" if experiment else configured
+    baseline = work / "atm_in.stock"
+    atm_in = case / "CaseDocs/atm_in"
+    ranks, steps = config["ranks"], config["steps"]
     namelists = managed_namelists(config)
     create = [source / "cime/scripts/create_newcase", "--case", case, "--compset", config["compset"],
               "--res", config["grid"],
               "--machine", f"sarb-{config['machine']}", "--compiler", "gnu", "--mpilib", "openmpi",
-              "--extra-machines-dir", work / "machine", "--pecount", RANKS,
+              "--extra-machines-dir", work / "machine", "--pecount", ranks,
               "--handle-preexisting-dirs", "u", "--run-unsupported"]
     change = ("./xmlchange", f"EXEROOT={work / 'bld'},RUNDIR={work / 'preview'},"
-              f"NTASKS={RANKS},NTHRDS=1,STOP_OPTION=nsteps,STOP_N={STEPS},"
+              f"NTASKS={ranks},NTHRDS=1,STOP_OPTION={config.get('stop_option', 'nsteps')},STOP_N={steps},"
               "RUN_TYPE=startup,CONTINUE_RUN=FALSE,GET_REFCASE=FALSE,REST_OPTION=never,RESUBMIT=0,DOUT_S=FALSE")
     changes = [change]
     if aod:
         changes.append(("./xmlchange", f"RUN_STARTDATE={aod['start_date']},START_TOD=0,CALENDAR=NO_LEAP,"
                         f"ATM_NCPL={AOD_COUPLING_STEPS_PER_DAY},NCPL_BASE_PERIOD=day"))
-        changes.append(("./xmlchange", f"CAM_CONFIG_OPTS={AOD_CAM_OPTIONS}"))
+        if not experiment:
+            changes.append(("./xmlchange", f"CAM_CONFIG_OPTS={AOD_CAM_OPTIONS}"))
     setup = ("./case.setup",)
     preview = ("./preview_namelists",)
-    if configured.exists():
+    if base_ready.is_file():
         reason = "CIME case setup and namelist generation already recorded"
         report_command(create, cwd=work, skip_reason=reason)
         for command in (*changes, setup, preview):
@@ -490,16 +520,39 @@ def prepare_case(config, env, log):
         for name, value in namelists.items():
             (case / name).write_text(value)
         case_cmd(config, *preview, env=env, log=log)
+        if experiment:
+            shutil.copyfile(atm_in, baseline)
+            atomic_json(base_ready, {"atm_in_sha256": digest(baseline)})
+    if experiment:
+        if digest(baseline) != read_json(base_ready)["atm_in_sha256"]:
+            raise DeploymentError(f"The saved default CAM namelist changed: {baseline}")
+        default_cam = baseline.read_text()
+        if experiment_run.namelist_value(default_cam, "cam_physpkg").strip("'\"") != "cam7":
+            raise DeploymentError(f"The default case did not select CAM7 physics in {baseline}")
+        override, entries = experiment_run.prepare_qfed(config, default_cam, lambda cmd: run(cmd, env=env, log=log))
+        namelists["user_nl_cam"] += override
+        if configured.is_file():
+            report_command(preview, cwd=case, skip_reason="QFED namelist already generated")
+        else:
+            (case / "user_nl_cam").write_text(namelists["user_nl_cam"])
+            case_cmd(config, *preview, env=env, log=log)
+        generated_cam = atm_in.read_text()
+        if experiment_run.emission_entries(generated_cam) != entries:
+            raise DeploymentError(f"Generated CAM surface emissions differ from the verified QFED merge in {atm_in}")
+        for name in ("cam_physpkg", "srf_emis_type", "srf_emis_cycle_yr", "ext_frc_specifier", "ext_frc_type"):
+            if experiment_run.namelist_value(default_cam, name) != experiment_run.namelist_value(generated_cam, name):
+                raise DeploymentError(f"The QFED configuration changed the compset default for {name} in {atm_in}")
+        progress(f"Verified the QFED replacements and default CAM forcing in {atm_in}")
     for name, value in namelists.items():
         if (case / name).read_text() != value:
-            raise DeploymentError(f"Managed smoke namelist changed: {case / name}")
+            raise DeploymentError(f"Managed namelist changed: {case / name}")
     if aod:
-        atm_in = case / "CaseDocs/atm_in"
         generated = atm_in.read_text()
-        for name in ("aod_nudge_on", "aod_tropo_only"):
+        enabled = ("aod_nudge_on", "aod_tropo_only", "nudge_model") if experiment else ("aod_nudge_on", "aod_tropo_only")
+        for name in enabled:
             if not re.search(rf"(?im)^\s*{name}\s*=\s*\.true\.\s*$", generated):
                 raise DeploymentError(f"Expected {name} = .true. in {atm_in}")
-    progress(f"Verified managed smoke namelists in {case}")
+    progress(f"Verified managed namelists in {case}")
 
     # A list can contain CIME XML variables. Resolve those through the case rather
     # than using shell expansion, which would use unrelated login variables.
@@ -573,6 +626,7 @@ def prepare(args, config, build):
     root = Path(config["root"])
     root.mkdir(parents=True, exist_ok=True)
     log = root / "prepare.log"
+    windows = experiment_run.require_run_inputs(config) if config.get("experiment") else None
     progress(f"CESM input data cache at {config['inputdata']}")
     packages = prepare_environment(config, args.create_env, log)
     revisions = prepare_source(config, tool_environment(config), log)
@@ -596,21 +650,30 @@ def prepare(args, config, build):
         cache.mkdir(parents=True, exist_ok=True)
     paths = prepare_case(config, env, log)
     ncdump = Path(config["build_prefix"]) / "bin/ncdump"
+    observations = experiment_run.verify_run_observations(config, windows, ncdump, env) if windows else {}
     files = stage_stock_inputs(paths, cache, Path(config["source"]), checksums, ncdump, env, not args.check_inputs_only,
                                prefer_direct_gdex=config["site"].get("prefer_direct_gdex", False))
     # The generated inventory itself is independent of individual job attempts.
     # A running job uses its own snapshot, so refreshing this file is safe.
-    atomic_json(work / "inputs.json", files)
+    atomic_json(work / "inputs.json", {**files, **observations})
     check_inputs = ("./check_input_data",)
-    if (work / "attempts").exists():
+    inputs_ready = work / "cime-inputs-ready.json"
+    if (work / "attempts").exists() or (config.get("experiment") and inputs_ready.is_file()):
         report_command(check_inputs, cwd=work / "case",
-                       skip_reason="attempt directory already exists and staged inputs passed verification")
+                       skip_reason="CIME inputs already checked and staged inputs passed verification")
     else:
         case_cmd(config, *check_inputs, env=env, log=log)
+        if config.get("experiment"):
+            atomic_json(inputs_ready, {"verified": timestamp()})
     if build:
         build_case(config, env, log)
-    atomic_json(root / f"{config['machine']}-current.json", {"deployment": key})
+    atomic_json(root / current_deployment_file(config), {"deployment": key})
     progress(f"Deployment {key} at {work}")
+
+
+def current_deployment_file(config):
+    kind = "run-current" if config.get("experiment") else "current"
+    return f"{config['machine']}-{kind}.json"
 
 
 def latest_attempt(config):
@@ -635,7 +698,8 @@ def submit(config, retry):
     if prior is not None:
         current = status(config)
         if not (retry and current["state"] == "failed"):
-            reason = f"smoke attempt {prior.name} already recorded with state {current['state']}"
+            kind = "CAM7 run" if config.get("experiment") else "smoke"
+            reason = f"{kind} attempt {prior.name} already recorded with state {current['state']}"
             command = read_json(prior / "submission.json", {}).get("command")
             if command:
                 report_command(command, cwd=prior, skip_reason=reason)
@@ -644,11 +708,11 @@ def submit(config, retry):
             return current
     number = int(prior.name) + 1 if prior else 1
     if number > 999:
-        raise DeploymentError("No smoke attempt numbers remain for this deployment")
+        raise DeploymentError("No attempt numbers remain for this deployment")
     files = read_json(work / "inputs.json")
     if not isinstance(files, dict):
         raise DeploymentError(f"Missing verified input inventory at {work / 'inputs.json'}")
-    if config.get("aod"):
+    if config.get("aod") and not config.get("experiment"):
         ncdump = Path(config["build_prefix"]) / "bin/ncdump"
         files.update(verify_aod_observations(config["aod"], config["steps"], ncdump, tool_environment(config)))
     attempt = work / "attempts" / f"{number:03d}"
@@ -659,7 +723,7 @@ def submit(config, retry):
     (attempt / "job.sh").write_text('#!/bin/bash\nset -e\nexec >> ' + shlex.quote(str(attempt / "worker.log"))
                                     + ' 2>&1\nexec ' + shlex.join(map(str, task)) + '\n')
     env = scheduler_environment(config["site"])
-    command = submission_command(config["site"], attempt, job_name, RANKS)
+    command = submission_command(config["site"], attempt, job_name, config["ranks"])
     if shutil.which(command[0], path=env.get("PATH")) is None:
         raise DeploymentError(f"{command[0]} is unavailable for {config['machine']}")
     submission = {"job_name": job_name, "command": command, "started": timestamp()}
@@ -686,7 +750,7 @@ def worker(attempt):
     work = attempt.parent.parent
     config = read_json(work / "deployment.json")
     env = tool_environment(config, scheduler_environment(config["site"]))
-    job_id, hosts = allocation(config["site"], env, RANKS)
+    job_id, hosts = allocation(config["site"], env, config["ranks"])
     receipt = attempt / "worker.json"
     result = {"job_id": job_id, "state": "running", "started": timestamp(), "allocated_hosts": dict(hosts)}
     atomic_json(receipt, result)
@@ -702,10 +766,16 @@ def worker(attempt):
         offset = len((work / "case/CaseStatus").read_text())
         case_cmd(config, "./case.submit", "--no-batch", env=env)
         aod_fields = AOD_FIELDS if config.get("aod") else ()
+        experiment = config.get("experiment")
+        if experiment:
+            aod_fields += experiment_run.EXPERIMENT_FIELDS
+        qfed = read_json(work / "qfed.json", {}) if experiment else {}
         result["history"] = verify_output(work / "case", run_dir, Path(config["build_prefix"]) / "bin/ncdump", env,
-                                          offset, aod_fields=aod_fields)
+                                          offset, aod_fields=aod_fields,
+                                          era5_path=experiment["era5_path"] if experiment else None,
+                                          qfed_files=tuple(record["staged"] for record in qfed.values()))
         result["state"] = "passed"
-        progress(f"Verified smoke run and {len(result['history'])} CAM history files in {run_dir}")
+        progress(f"Verified {'CAM7' if experiment else 'smoke'} run and {len(result['history'])} CAM history files in {run_dir}")
     except (DeploymentError, OSError, subprocess.CalledProcessError) as error:
         result.update({"state": "failed", "error": str(error)})
         raise
@@ -714,14 +784,26 @@ def worker(attempt):
         atomic_json(receipt, result)
 
 
-def parse_args(argv):
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(argv, *, experiment=False):
+    description = "Configure, build, and submit the CAM7 VIIRS, ERA5, and QFED run on AMI." if experiment else __doc__
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("action", choices=("plan", "prepare", "build", "submit", "status"))
-    parser.add_argument("--machine", choices=("ami", "k4"), help="Override hostname detection")
-    parser.add_argument("--stock-smoke", action="store_true", help="Select the stock CAM7 ne3pg3 smoke case")
-    parser.add_argument("--aod-obs-path", type=Path, help="Root directory for f09 MODIS or VIIRS observations")
+    parser.set_defaults(experiment=experiment, stock_smoke=False)
+    if experiment:
+        parser.add_argument("--machine", choices=("ami",), default="ami", help="AMI Grid Engine site")
+        parser.add_argument("--end-date", type=date.fromisoformat, help=f"Inclusive last day (default {experiment_run.END_DATE})")
+        parser.add_argument("--era5-dir", type=Path, help="Root directory for f09/L32 ERA5 analyses")
+        parser.add_argument("--era5-template", help="Relative CAM ERA5 analysis filename template")
+        parser.add_argument("--qfed-dir", type=Path, help="Directory of f09 QFED surface emissions for the run year")
+        parser.add_argument("--ranks", type=int, default=48, help="AMI MPI slots (default 48)")
+        parser.add_argument("--aod-obs-path", "--viirs-dir", type=Path, help="Root directory for f09 VIIRS AOD observations")
+    else:
+        parser.add_argument("--machine", choices=("ami", "k4"), help="Override hostname detection")
+        parser.add_argument("--stock-smoke", action="store_true", help="Select the stock CAM7 ne3pg3 smoke case")
+        parser.add_argument("--aod-obs-path", type=Path, help="Root directory for f09 MODIS or VIIRS observations")
     parser.add_argument("--aod-obs-template", help="Relative CAM AOD observation filename template")
-    parser.add_argument("--start-date", type=date.fromisoformat, help=f"AOD smoke start date (YYYY-MM-DD, default {AOD_START_DATE})")
+    start = experiment_run.START_DATE if experiment else AOD_START_DATE
+    parser.add_argument("--start-date", type=date.fromisoformat, help=f"Start date (YYYY-MM-DD, default {start})")
     parser.add_argument("--root", type=Path, help="Deployment and output directory")
     parser.add_argument("--inputdata", type=Path, help="Persistent CESM DIN_LOC_ROOT directory")
     parser.add_argument("--source", type=Path, help="Dedicated beta08 CESM checkout")
@@ -734,13 +816,16 @@ def parse_args(argv):
     parser.add_argument("--check-inputs-only", action="store_true", help="Require inputs to be staged already")
     parser.add_argument("--checksums", type=Path, help="SHA-256 list with paths relative to DIN_LOC_ROOT")
     parser.add_argument("--queue", help="Override the machine's default queue")
-    parser.add_argument("--walltime", default="01:00:00", help="Smoke job walltime (default: 01:00:00)")
+    walltime = "24:00:00" if experiment else "01:00:00"
+    parser.add_argument("--walltime", default=walltime, help=f"Job walltime (default {walltime})")
     parser.add_argument("--deployment", help="Inspect a specific deployment key with status")
-    parser.add_argument("--retry", action="store_true", help="Submit a fresh attempt after a failed smoke job")
-    parser.add_argument("--wait", action="store_true", help="Poll a submitted smoke job to completion")
+    parser.add_argument("--retry", action="store_true", help="Submit a fresh attempt after a failed job")
+    parser.add_argument("--wait", action="store_true", help="Poll a submitted job to completion")
     args = parser.parse_args(argv)
     if args.build_jobs < 1:
         parser.error("--build-jobs must be positive")
+    if experiment and args.ranks < 1:
+        parser.error("--ranks must be positive")
     if args.stock_smoke and (args.aod_obs_path or args.aod_obs_template or args.start_date):
         parser.error("AOD observation and start-date options require the f09 AOD case")
     if args.deployment and (args.action != "status" or not re.fullmatch(r"[0-9a-f]{16}", args.deployment)):
@@ -752,13 +837,13 @@ def parse_args(argv):
     return args
 
 
-def execute(argv, logs):
+def execute(argv, logs, *, experiment=False):
     if len(argv) == 2 and argv[0] == "_worker":
         attempt = Path(argv[1])
         logs.enter_context(deployment_log(attempt, "worker"))
         worker(attempt)
         return 0
-    args = parse_args(argv)
+    args = parse_args(argv, experiment=experiment)
     config = settings(args)
     root = Path(config["root"])
     if args.action == "plan":
@@ -770,12 +855,12 @@ def execute(argv, logs):
         root.mkdir(parents=True, exist_ok=True)
     if not root.is_dir():
         raise DeploymentError(f"No deployment root at {root}")
-    logs.enter_context(deployment_log(root, args.action))
+    logs.enter_context(deployment_log(root, f"run-{args.action}" if experiment else args.action))
     progress(f"{timestamp()} {args.action} on {config['machine'].upper()} at {root}")
     progress(f"Acquiring deployment lock at {root / '.deploy.lock'}")
     with locked(root / ".deploy.lock"):
         if args.action == "status":
-            current = read_json(root / f"{config['machine']}-current.json", {})
+            current = read_json(root / current_deployment_file(config), {})
             key = args.deployment or current.get("deployment")
             if not key:
                 raise DeploymentError(f"No recorded {config['machine']} deployment under {root}")
@@ -802,10 +887,10 @@ def execute(argv, logs):
     return int(result["state"] == "failed")
 
 
-def main(argv):
+def main(argv, *, experiment=False):
     with ExitStack() as logs:
         try:
-            return execute(argv, logs)
+            return execute(argv, logs, experiment=experiment)
         except (DeploymentError, OSError, ValueError, subprocess.CalledProcessError) as error:
             if isinstance(error, subprocess.CalledProcessError) and error.stderr:
                 progress(error.stderr.strip())

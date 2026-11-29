@@ -126,6 +126,14 @@ def observation_filename(template, day, second):
     return re.sub(r"%[ymds%]", lambda match: tokens[match[0]], template)
 
 
+def verify_aod_header(path, header):
+    if not all(re.search(pattern, header, re.MULTILINE) for pattern in (
+        r"^\s*lat\s*=\s*192\s*;", r"^\s*lon\s*=\s*288\s*;", r"^\s*(?:float|double)\s+time\s*;",
+        r"^\s*(?:float|double)\s+(?:aod_weighted_mean|AOD_mean)\(\s*lat\s*,\s*lon\s*\)\s*;",
+    )):
+        raise DeploymentError(f"Expected an f09 AOD field and scalar time in {path}")
+
+
 def verify_aod_observations(aod, steps, ncdump, env):
     start = date.fromisoformat(aod["start_date"])
     previous = start - timedelta(days=1)
@@ -146,11 +154,7 @@ def verify_aod_observations(aod, steps, ncdump, env):
         command = [ncdump, "-h", path]
         report_command(command)
         header = subprocess.check_output(command, env=env, text=True, stderr=subprocess.PIPE)
-        if not all(re.search(pattern, header, re.MULTILINE) for pattern in (
-            r"^\s*lat\s*=\s*192\s*;", r"^\s*lon\s*=\s*288\s*;", r"^\s*(?:float|double)\s+time\s*;",
-            r"^\s*(?:float|double)\s+(?:aod_weighted_mean|AOD_mean)\(\s*lat\s*,\s*lon\s*\)\s*;",
-        )):
-            raise DeploymentError(f"Expected an f09 AOD field and scalar time in {path}")
+        verify_aod_header(path, header)
         files[str(path)] = path.stat().st_size
     progress(f"Verified {len(files)} f09 AOD observation windows for the tropospheric smoke case")
     return files

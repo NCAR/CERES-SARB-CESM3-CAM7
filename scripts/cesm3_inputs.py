@@ -77,7 +77,7 @@ def stock_inventory(case, resolve):
             if not separator:
                 raise DeploymentError(f"Invalid input list entry in {path}: {raw_line}")
             name, value = name.strip(), value.strip()
-            if name.endswith(("datapath", "data_path")) or value.endswith("/dev/null"):
+            if name.endswith(("datapath", "data_path")) or name.lower() == "nudge_path" or value.endswith("/dev/null"):
                 continue
             value = resolve(value)
             if "/" not in value or value.startswith("unknown"):
@@ -111,6 +111,10 @@ def read_checksums(path):
     return hashes
 
 
+def file_stamp(stat):
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
 def input_problem(path, expected_hash, ncdump, env, receipt):
     try:
         stat = path.stat()
@@ -123,7 +127,7 @@ def input_problem(path, expected_hash, ncdump, env, receipt):
     netcdf = path.suffix.lower() in {".nc", ".nc4", ".cdf"}
     check_header = [ncdump, "-k", path]
     # A prior verification remains valid only for the same file and checksum.
-    fingerprint = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+    fingerprint = file_stamp(stat)
     if receipt and receipt["stat"] == fingerprint and receipt.get("expected_sha256") == expected_hash:
         if netcdf:
             report_command(check_header, skip_reason="input unchanged since its verified cache receipt")

@@ -195,7 +195,7 @@ def log_contains(path, marker):
         return any(pattern.search(line) for line in log)
 
 
-def verify_output(case, run_dir, ncdump, env, status_offset, *, aod_fields=()):
+def verify_output(case, run_dir, ncdump, env, status_offset, *, aod_fields=(), era5_path=None, qfed_files=()):
     status = (case / "CaseStatus").read_text()[status_offset:]
     if "case.run success" not in status:
         raise DeploymentError("CIME did not record a successful case.run for this attempt")
@@ -206,11 +206,21 @@ def verify_output(case, run_dir, ncdump, env, status_offset, *, aod_fields=()):
         for marker in (r"AODNUDGE:\s*troposphere only=\s*T\b", r"AODNUDGE:\s*reading\s+"):
             if not any(log_contains(path, marker) for path in run_dir.glob("atm.log.*")):
                 raise DeploymentError(f"Missing tropospheric AOD activation or observation reads in {run_dir}")
+    if era5_path:
+        cam_logs = tuple(run_dir.glob("atm.log.*"))
+        markers = [rf"PIO_OPEN:\s*file=\s*{re.escape(era5_path)}",
+                   r"AODNUDGE hit-rate.*nudged_frac=\s*(?:[1-9]\d*\.\d+|0\.\d*[1-9]\d*)\b"]
+        markers += [rf"srf_emissions_inti.*{re.escape(path)}" for path in qfed_files]
+        for marker in markers:
+            if not any(log_contains(path, marker) for path in cam_logs):
+                raise DeploymentError(f"Missing CAM run evidence matching {marker} in {run_dir}")
     history = sorted(path for tape in ("h0", "h0i") for path in run_dir.glob(f"*.cam.{tape}.*.nc"))
     if not history:
         raise DeploymentError(f"No CAM history files found in {run_dir}")
     for path in history:
-        header = subprocess.run([ncdump, "-h", path], capture_output=True, text=True, check=True, env=env).stdout
+        command = [ncdump, "-h", path]
+        report_command(command)
+        header = subprocess.run(command, capture_output=True, text=True, check=True, env=env).stdout
         for name in ("PS", *aod_fields):
             if not re.search(rf"\b(?:float|double)\s+{name}\(\s*time\s*,", header):
                 raise DeploymentError(f"CAM history is missing the expected {name}(time, ...) field in {path}")

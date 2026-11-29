@@ -1,4 +1,42 @@
-# CESM3 CAM7 smoke deployment on AMI and K4
+# CESM3 CAM7 deployment on AMI and K4
+
+## June 2026 VIIRS run on AMI
+
+Use these commands from the repository root on AMI.
+
+~~~bash
+python3 scripts/run_cam7.py plan
+python3 scripts/run_cam7.py submit
+python3 scripts/run_cam7.py status
+~~~
+
+The run covers June 1 through June 30, 2026 using F2000dev on the f09 grid.
+It uses three-hour NOAA-20 VIIRS AOD with troposphere-only scaling and nudges
+U, V, temperature, and humidity to the three-hour ERA5 analyses. The default
+allocation is 48 MPI slots in scf.q with a 24-hour walltime.
+Use prepare for case and input setup, or build to stop after compilation.
+Add --create-env if the build or tools Conda environment needs to be installed.
+Use --help for date, input path, and scheduler options.
+
+The initial input paths are from the June 2026 launchers and live under
+/CERES/sarb/aviudezm. The driver verifies the VIIRS and ERA5 windows through
+July 1 at 00 UTC and the May 31 at 21 UTC VIIRS window. It replaces the
+matching surface fire emission entries with QFED, retaining the stock
+anthropogenic and elevated emissions and any fire sources without a matching
+QFED file. F2000dev uses year-2000 climatological forcing. The staged QFED
+copies keep the June 2026 fluxes and their original NetCDF time coordinate,
+with a date axis mapped to the year CAM uses to look up cyclical emissions.
+
+The driver mirrors console output to UTC-timestamped logs under
+/CERES/sarb/$USER/cesm3-cam7/logs. Repeating submit for the same configuration
+reuses the verified setup, inputs, build, and recorded job. It prints the
+commands skipped for completed work. Use submit --retry after a recorded
+failure or submit --wait to follow a job. CAM logs and three-hour AOD history
+are under the printed deployment directory in attempts/001/run for the first
+attempt. The worker verifies that CAM applied VIIRS nudging and opened the
+ERA5 and QFED inputs.
+
+## Smoke deployment
 
 The driver uses CESM `cesm3_0_beta08` at `8ce857e8ba55` with CAM `cam6_4_161`
 and the GNU compatibility patch tested on Orion. By default it installs the

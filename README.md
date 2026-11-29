@@ -22,6 +22,10 @@ existing Conda prefixes, stages the inputs for the generated CIME case, and
 keeps a record of the build and batch job. See the
 [cluster deployment guide](docs/cluster-deployment.md).
 
+On AMI, [scripts/run_cam7.py](scripts/run_cam7.py) configures and submits the
+June 2026 VIIRS, ERA5, and QFED run with the default F2000dev CAM7 compset.
+See the [June 2026 run instructions](docs/cluster-deployment.md#june-2026-viirs-run-on-ami).
+
 ## Supported configuration
 
 - **CAM7 physics**, with the original integration based on CESM
