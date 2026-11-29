@@ -306,6 +306,19 @@ class DeploymentTests(unittest.TestCase):
             result = batch.smoke_status(site, self.root, "model", {})
         self.assertEqual((result["state"], result["scheduler"]), ("failed", "unavailable"))
 
+    def test_grid_engine_rejection_can_be_retried_after_an_invalid_queue(self):
+        site = self.sites["ami"]
+        inputs.atomic_json(self.root / "submission.json", {"job_name": "example"})
+        query = subprocess.CompletedProcess([], 0, "<job_info><queue_info/></job_info>", "")
+        with patch.object(batch.subprocess, "run", return_value=query):
+            (self.root / "qsub.log").write_text("qsub: connection reset\n")
+            self.assertEqual(batch.smoke_status(site, self.root, "model", {})["state"],
+                             "submission-unconfirmed")
+            (self.root / "qsub.log").write_text(
+                'Job was rejected because job requests unknown queue "scf.q@bad-host".\n')
+            result = batch.smoke_status(site, self.root, "model", {})
+        self.assertEqual((result["state"], result["scheduler"]), ("failed", "rejected"))
+
     def test_ami_qrsh_uses_only_scheduler_assigned_hosts(self):
         qrsh = self.root / "bin/linux-x64/qrsh"
         qrsh.parent.mkdir(parents=True)

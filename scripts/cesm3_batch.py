@@ -107,6 +107,10 @@ def smoke_status(site, attempt, user, env):
             submission["job_id"] = job_id
             atomic_json(submission_path, submission)
     if job_id is None:
+        diagnostics = attempt / "qsub.log"
+        if (site["scheduler"] == "gridengine" and diagnostics.is_file()
+                and re.search(r"(?m)^Job was rejected because\b", diagnostics.read_text(errors="replace"))):
+            return {"state": "failed", "scheduler": "rejected", "job_name": job_name, "attempt": str(attempt)}
         return {"state": "submission-unconfirmed", "job_name": job_name, "attempt": str(attempt)}
     state, code = scheduler_outcome(site, job_id, job_name, user, env)
     verified = result.get("state") == "passed" and result.get("job_id") == job_id
