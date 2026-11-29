@@ -190,10 +190,14 @@ def require_run_inputs(config):
     for product, paths in windows.items():
         if len(set(paths)) != len(paths):
             raise DeploymentError(f"The {product} filename template must distinguish all three-hour windows")
-        missing = [path for path in paths if not path.is_file()]
+        # CAM can use the adjacent in-run snapshot when an exterior AOD window is absent.
+        required = paths[1:-1] if product == "VIIRS" else paths
+        missing = [path for path in required if not path.is_file()]
         if missing:
             examples = "\n".join(map(str, missing[:8]))
-            raise DeploymentError(f"{len(missing)} of {len(paths)} {product} windows are missing or inaccessible\n{examples}")
+            raise DeploymentError(
+                f"{len(missing)} of {len(required)} required {product} windows are missing or inaccessible\n{examples}"
+            )
     return windows
 
 
@@ -202,16 +206,23 @@ def verify_run_observations(config, windows, ncdump, env):
     receipts = read_json(path, {})
     verified = {}
     for product, check_header in (("VIIRS", verify_aod_header), ("ERA5", verify_era5_header)):
-        for file in windows[product]:
-            stamp = file_stamp(file.stat())
+        paths = windows[product]
+        optional = {paths[0], paths[-1]} if product == "VIIRS" else set()
+        count = 0
+        for file in paths:
             command = [ncdump, "-h", file]
+            if file in optional and not file.exists():
+                report_command(command, skip_reason="optional VIIRS boundary window absent, CAM can use adjacent retrievals")
+                continue
+            stamp = file_stamp(file.stat())
             if receipts.get(str(file)) == stamp:
                 report_command(command, skip_reason=f"{product} header already verified")
             else:
                 report_command(command)
                 check_header(file, subprocess.check_output(command, env=env, text=True, stderr=subprocess.PIPE))
             verified[str(file)] = stamp
-        progress(f"Verified {len(windows[product])} {product} windows for the CAM7 run")
+            count += 1
+        progress(f"Verified {count} {product} windows for the CAM7 run")
     atomic_json(path, verified)
     return {name: stamp[2] for name, stamp in verified.items()}
 

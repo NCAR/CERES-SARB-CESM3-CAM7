@@ -133,7 +133,7 @@ class Cam7RunTests(unittest.TestCase):
         self.assertFalse(any("CAM_CONFIG_OPTS" in arg for command in visited for arg in command))
         self.assertEqual(sum(call.args[0][0].name == "create_newcase" for call in launched.call_args_list), 1)
 
-    def test_run_observations_are_verified_once_and_inventory_keeps_the_bounds(self):
+    def test_run_observations_require_in_run_viirs_and_era5_with_optional_viirs_bounds(self):
         self.stock()
         self.config["experiment"]["end_date"] = "2026-06-01"
         self.config["aod"]["path"] = str(self.root / "viirs")
@@ -150,13 +150,30 @@ class Cam7RunTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"verified file")
                 contents[path] = headers[product]
+        stderr = StringIO()
+        viirs_bounds = (windows["VIIRS"][0], windows["VIIRS"][-1])
         with patch.object(run.subprocess, "check_output", side_effect=lambda cmd, **_: contents[cmd[-1]]) as command:
-            with redirect_stderr(StringIO()):
+            with redirect_stderr(stderr):
                 self.assertEqual(windows, run.require_run_inputs(self.config))
                 files = run.verify_run_observations(self.config, windows, "ncdump", {})
                 self.assertEqual(files, run.verify_run_observations(self.config, windows, "ncdump", {}))
+                for boundary in viirs_bounds:
+                    boundary.unlink()
+                self.assertEqual(windows, run.require_run_inputs(self.config))
+                without_bounds = run.verify_run_observations(self.config, windows, "ncdump", {})
         self.assertEqual(command.call_count, len(contents))
         self.assertEqual(set(files), {str(path) for path in contents})
+        self.assertEqual(set(without_bounds), set(files) - {str(path) for path in viirs_bounds})
+        self.assertEqual(stderr.getvalue().count("optional VIIRS boundary window absent"), 2)
+
+        in_run = windows["VIIRS"][1]
+        in_run.unlink()
+        with self.assertRaisesRegex(inputs.DeploymentError, "1 of 8 required VIIRS windows"):
+            run.require_run_inputs(self.config)
+        in_run.write_bytes(b"verified file")
+        windows["ERA5"][-1].unlink()
+        with self.assertRaisesRegex(inputs.DeploymentError, "1 of 9 required ERA5 windows"):
+            run.require_run_inputs(self.config)
 
     def test_repeat_submit_reuses_grid_engine_job(self):
         inputs.atomic_json(self.root / "inputs.json", {})
