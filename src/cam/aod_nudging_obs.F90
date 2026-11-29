@@ -2,7 +2,7 @@ module aod_nudging_obs
 !-----------------------------------------------------------------------------
 ! Contract-file IO for AOD nudging.
 !   - filename from template+date via interpret_filename_spec (%y%m%d.%s)
-!   - read aod_weighted_mean(lat,lon) with infld (scatter to chunks)
+!   - read aod_weighted_mean or the published CERES AOD_mean field with infld
 !   - read each file's scalar CF time (window center) for interpolation
 !   - require exact f09 grid identity; no in-model interpolation
 !   - hold two bracketing snapshots and expose per-chunk target AOD + mask
@@ -215,7 +215,12 @@ contains
                1, pcols, begchunk, endchunk, fld, found, &
                gridname='physgrid', timelevel=1)
     if (.not. found) then
-      call endrun('aod_obs::load_window: variable aod_weighted_mean missing in '//trim(fname))
+      call infld('AOD_mean', fileID, dim1name, dim2name, &
+                 1, pcols, begchunk, endchunk, fld, found, &
+                 gridname='physgrid', timelevel=1)
+    end if
+    if (.not. found) then
+      call endrun('aod_obs::load_window: aod_weighted_mean and AOD_mean missing in '//trim(fname))
     end if
 
     ierr = pio_inq_varid(fileID, 'time', time_vid)

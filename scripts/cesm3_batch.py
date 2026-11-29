@@ -190,22 +190,28 @@ def verify_mpi(site, deployment, run_dir, env, hosts):
 
 def log_contains(path, marker):
     opener = gzip.open if path.suffix == ".gz" else Path.open
+    pattern = re.compile(marker)
     with opener(path, "rt", errors="replace") as log:
-        return any(marker in line for line in log)
+        return any(pattern.search(line) for line in log)
 
 
-def verify_output(case, run_dir, ncdump, env, status_offset):
+def verify_output(case, run_dir, ncdump, env, status_offset, *, aod_fields=()):
     status = (case / "CaseStatus").read_text()[status_offset:]
     if "case.run success" not in status:
         raise DeploymentError("CIME did not record a successful case.run for this attempt")
     for pattern, marker in [("atm.log.*", "END OF MODEL RUN"), ("med.log.*", "SUCCESSFUL TERMINATION OF CMEPS")]:
         if not any(log_contains(path, marker) for path in run_dir.glob(pattern)):
             raise DeploymentError(f"Missing {marker} in {run_dir / pattern}")
-    history = sorted(run_dir.glob("*.cam.h0.*.nc"))
+    if aod_fields:
+        for marker in (r"AODNUDGE:\s*troposphere only=\s*T\b", r"AODNUDGE:\s*reading\s+"):
+            if not any(log_contains(path, marker) for path in run_dir.glob("atm.log.*")):
+                raise DeploymentError(f"Missing tropospheric AOD activation or observation reads in {run_dir}")
+    history = sorted(path for tape in ("h0", "h0i") for path in run_dir.glob(f"*.cam.{tape}.*.nc"))
     if not history:
         raise DeploymentError(f"No CAM history files found in {run_dir}")
     for path in history:
         header = subprocess.run([ncdump, "-h", path], capture_output=True, text=True, check=True, env=env).stdout
-        if not re.search(r"\b(?:float|double) PS\(time,", header):
-            raise DeploymentError(f"CAM history is missing the expected PS(time, ...) field in {path}")
+        for name in ("PS", *aod_fields):
+            if not re.search(rf"\b(?:float|double)\s+{name}\(\s*time\s*,", header):
+                raise DeploymentError(f"CAM history is missing the expected {name}(time, ...) field in {path}")
     return [str(path) for path in history]

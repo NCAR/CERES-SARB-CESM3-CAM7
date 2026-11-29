@@ -1,12 +1,13 @@
 # CESM3 CAM7 smoke deployment on AMI and K4
 
 The driver uses CESM `cesm3_0_beta08` at `8ce857e8ba55` with CAM `cam6_4_161`
-and the GNU compatibility patch tested on Orion. It builds a stock CAM7
-LT-58L case on `ne3pg3_ne3pg3_mt232` with year-2000 climatological forcing,
-four MPI ranks, and six steps. It requests a short CAM history stream with
-surface pressure to verify model I/O. A production f09/L32/MAM4 test needs
-its experiment's selected forcing, user mods, and any ERA5, AOD, or optics
-inputs in addition to stock CESM data.
+and the GNU compatibility patch tested on Orion. By default it installs the
+SARB overlay in a dedicated CAM checkout and builds the six-step CAM7
+f09/L32/MAM4 case with year-2000 climatological forcing, four MPI ranks,
+`aod_nudge_on = .true.` and `aod_tropo_only = .true.`. The worker checks CAM
+logs for activation and observation reads, and checks history for surface
+pressure and AOD diagnostics. Use `--stock-smoke` for the original CAM7
+LT-58L case on `ne3pg3_ne3pg3_mt232`.
 
 ## Run on the target cluster
 
@@ -27,6 +28,23 @@ the same options if you change a path or queue. `--machine ami` and
 `--machine k4` override hostname detection. `status` reports the latest
 deployment for the selected machine and root. Use `status --deployment KEY`
 with the printed key to inspect an earlier deployment.
+
+### Observation inputs
+
+The AOD case starts on July 1, 2008 by default. On AMI it uses the documented
+MODIS publication at `/CERES/sarb/$USER/MODIS/` with the template
+`%y/%m/%d/CER_AOD-3hr-f09_MODIS-Terra-Aqua.%y%m%d.%s.nc`. On K4 it looks
+under `<root>/observations/` with the legacy filename template
+`MODIS_VIIRS_AOD_3hr_f09.%y%m%d.%s.nc`. The reader accepts `aod_weighted_mean`
+and `AOD_mean`. Supply `--aod-obs-path`, `--aod-obs-template`, and
+`--start-date YYYY-MM-DD` to use another f09 product such as VIIRS. When
+`--aod-obs-path` is specified, the legacy template is the default.
+
+`submit` validates the initial three observation windows, including the
+21:00 UTC window on the preceding model day, and checks that the files are
+visible inside the allocation. `build` can compile with the observation
+paths configured before those files are staged. A production experiment
+needs its selected forcing, user mods, and any ERA5 or optics inputs.
 
 Deployment commands stream progress to the terminal and print the path to a
 new UTC-timestamped log under `<root>/logs/`. On AMI this defaults to

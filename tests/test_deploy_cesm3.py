@@ -13,6 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import cesm3_batch as batch
+import cesm3_cam as cam
 import cesm3_inputs as inputs
 import deploy_cesm3 as deploy
 
@@ -23,6 +24,55 @@ class DeploymentTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         self.sites = inputs.read_json(deploy.CONFIG / "sites.json")
+
+    def test_default_case_enables_f09_tropospheric_aod(self):
+        args = ["plan", "--machine", "ami", "--root", str(self.root)]
+        default = deploy.settings(deploy.parse_args(args))
+        stock = deploy.settings(deploy.parse_args([*args, "--stock-smoke"]))
+        self.assertEqual(default["grid"], "f09_f09_mg17")
+        self.assertEqual(default["aod"]["start_date"], "2008-07-01")
+        names = deploy.managed_namelists(default)["user_nl_cam"]
+        self.assertIn("aod_nudge_on = .true.\naod_tropo_only = .true.", names)
+        self.assertIn("CER_AOD-3hr-f09_MODIS-Terra-Aqua", names)
+        self.assertIn(deploy.AOD_INITIAL_FILE, names)
+        self.assertEqual(stock["grid"], "ne3pg3_ne3pg3_mt232")
+        self.assertNotIn("aod_nudge_on", deploy.managed_namelists(stock)["user_nl_cam"])
+        self.assertNotEqual(default["source"], stock["source"])
+        self.assertEqual(default["inputdata"], stock["inputdata"])
+
+    def test_verifies_both_aod_schemas_and_bounding_windows(self):
+        template = "%y/%m/%d/CER_AOD-3hr-f09_VIIRS-NOAA20.%y%m%d.%s.nc"
+        args = ["plan", "--machine", "ami", "--aod-obs-path", str(self.root),
+                "--aod-obs-template", template, "--start-date", "2020-03-01"]
+        config = deploy.settings(deploy.parse_args(args))
+        relative_paths = ["2020/02/28/CER_AOD-3hr-f09_VIIRS-NOAA20.20200228.75600.nc",
+                          "2020/03/01/CER_AOD-3hr-f09_VIIRS-NOAA20.20200301.00000.nc",
+                          "2020/03/01/CER_AOD-3hr-f09_VIIRS-NOAA20.20200301.10800.nc"]
+        for relative in relative_paths:
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"observation")
+        for field in ("AOD_mean", "aod_weighted_mean"):
+            with self.subTest(field=field):
+                header = f"dimensions:\n lat = 192 ;\n lon = 288 ;\nvariables:\n double time ;\n float {field}(lat, lon) ;\n"
+                with patch.object(cam.subprocess, "check_output", return_value=header), redirect_stderr(StringIO()):
+                    files = cam.verify_aod_observations(config["aod"], config["steps"], "ncdump", {})
+                self.assertEqual(list(files), [str(self.root / name) for name in relative_paths])
+
+    def test_aod_history_requires_tropo_activation_and_observation_reads(self):
+        (self.root / "CaseStatus").write_text("case.run success\n")
+        atm = self.root / "atm.log.1"
+        atm.write_text(" AODNUDGE:     troposphere only= T\n AODNUDGE: reading /obs.nc\nEND OF MODEL RUN\n")
+        (self.root / "med.log.1").write_text("SUCCESSFUL TERMINATION OF CMEPS\n")
+        history = self.root / "case.cam.h0i.2008-07-01-01800.nc"
+        history.touch()
+        fields = ("AODNDG_MASK", "AODNDG_FIXED_PRE", "AODNDG_FIXED_POST")
+        header = "\n".join(f"float {field}(time, lat, lon) ;" for field in ("PS", *fields))
+        with patch.object(batch.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, header, "")):
+            self.assertEqual(batch.verify_output(self.root, self.root, "ncdump", {}, 0, aod_fields=fields), [str(history)])
+            atm.write_text(" AODNUDGE:     troposphere only= T\nEND OF MODEL RUN\n")
+            with self.assertRaisesRegex(inputs.DeploymentError, "observation reads"):
+                batch.verify_output(self.root, self.root, "ncdump", {}, 0, aod_fields=fields)
 
     def test_build_mirrors_live_subprocess_output_and_failures(self):
         child = self.root / "build_step.py"

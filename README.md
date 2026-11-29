@@ -16,10 +16,11 @@ with prescribed LW scattering.
 
 ## AMI and K4 smoke deployment
 
-[`scripts/deploy_cesm3.py`](scripts/deploy_cesm3.py) builds and verifies the
-stock beta08 CAM7 smoke case on AMI and K4. It supports existing Conda
-prefixes, stages the inputs for the generated CIME case, and keeps a record
-of the build and batch job. See the [cluster deployment guide](docs/cluster-deployment.md).
+[`scripts/deploy_cesm3.py`](scripts/deploy_cesm3.py) builds the beta08 CAM7
+f09/L32/MAM4 smoke case with tropospheric AOD nudging on AMI and K4. It supports
+existing Conda prefixes, stages the inputs for the generated CIME case, and
+keeps a record of the build and batch job. See the
+[cluster deployment guide](docs/cluster-deployment.md).
 
 ## Supported configuration
 
@@ -182,7 +183,7 @@ Each file has the exact f09 grid described above. The fields read by CAM are:
 | --- | --- |
 | `lat` | 192 latitude centers, in degrees north. |
 | `lon` | 288 longitude centers, in degrees east. |
-| `aod_weighted_mean` | `(lat,lon)` dimensionless target AOD at 550 nm; use `-999` for missing observations. |
+| `aod_weighted_mean` or `AOD_mean` | `(lat,lon)` dimensionless target AOD at 550 nm. The reader prefers `aod_weighted_mean` and also accepts the published CERES `AOD_mean` field. Use `-999` for missing observations. |
 | `time` | Scalar window-center time; the original contract uses `hours since 2000-01-01 00:00:00 UTC`, calendar `gregorian`. For three-hour windows, the center is 90 minutes after the filename's start time. |
 
 The reader assumes time differences are in hours; it does not convert arbitrary

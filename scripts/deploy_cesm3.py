@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Prepare, build, and verify the pinned CESM3/CAM7 smoke case on AMI or K4."""
+"""Build and verify the pinned CESM3/CAM7 tropospheric AOD case on AMI or K4."""
 
 import argparse
 from contextlib import ExitStack, nullcontext
+from datetime import date
 import hashlib
 import json
 import os
@@ -21,6 +22,10 @@ from cesm3_batch import (
     allocation, scheduler_environment, smoke_status, submission_command, valid_job_id,
     verify_mpi, verify_output,
 )
+from cesm3_cam import (
+    AOD_COUPLING_STEPS_PER_DAY, AOD_TIMES_PER_DAY, observation_filename, overlay_assets,
+    prepare_cam_overlay, verify_aod_observations,
+)
 from cesm3_inputs import (
     DeploymentError, atomic_json, digest, locked, read_checksums, read_json,
     stage_stock_inputs, stock_inventory, verify_compute_inputs,
@@ -37,8 +42,16 @@ YAML_CPP_URL = "https://github.com/jbeder/yaml-cpp.git"
 YAML_CPP_COMMIT = "65c1c270dbe7eec37b2df2531d7497c4eea79aee"
 CAM_PATCH = "cam6_4_161-orion-gnu15.patch"
 CAM_POSTIMAGES = {"cime_config/buildlib": "c2686f40", "src/chemistry/mozart/mo_tuvx.F90": "7644277f"}
-COMPSET = "2000_CAM70%LT_CLM60%SP_CICE%PRES_DOCN%DOM_MOSART_SGLC_SWAV"
-GRID = "ne3pg3_ne3pg3_mt232"
+STOCK_COMPSET = "2000_CAM70%LT_CLM60%SP_CICE%PRES_DOCN%DOM_MOSART_SGLC_SWAV"
+STOCK_GRID = "ne3pg3_ne3pg3_mt232"
+AOD_COMPSET = "2000_CAM70_CLM60%SP_CICE%PRES_DOCN%DOM_MOSART_SGLC_SWAV"
+AOD_GRID = "f09_f09_mg17"
+AOD_CAM_OPTIONS = "-phys cam7 -chem ghg_mam4 -nlev 32"
+AOD_INITIAL_FILE = "atm/cam/inic/fv/cami-mam3_0000-01-01_0.9x1.25_L32_c141031.nc"
+AOD_START_DATE = "2008-07-01"
+AOD_TEMPLATE = "MODIS_VIIRS_AOD_3hr_f09.%y%m%d.%s.nc"
+AMI_AOD_TEMPLATE = "%y/%m/%d/CER_AOD-3hr-f09_MODIS-Terra-Aqua.%y%m%d.%s.nc"
+AOD_FIELDS = ("AODNDG_OBS", "AODNDG_RATIO", "AODNDG_MASK", "AODNDG_FIXED_PRE", "AODNDG_FIXED_POST")
 RANKS = 4
 STEPS = 6
 NAMELISTS = {
@@ -102,15 +115,41 @@ def settings(args):
                       if p.is_file()), Path.home() / "miniforge3/bin/conda")
     conda = absolute_path(conda)
     prefixes = conda.parent.parent / "envs"
+    source_name = CESM_TAG
+    aod = None
+    if not args.stock_smoke:
+        default_observations = root / "observations"
+        default_template = AOD_TEMPLATE
+        if machine == "ami" and args.aod_obs_path is None:
+            default_observations = Path("/CERES/sarb") / username / "MODIS"
+            default_template = AMI_AOD_TEMPLATE
+        template = args.aod_obs_template or default_template
+        if (
+            not re.fullmatch(r"(?:[A-Za-z0-9/._+-]|%[ymds%])+", template)
+            or Path(template).is_absolute() or ".." in Path(template).parts
+        ):
+            raise DeploymentError("Use a relative AOD filename template with CAM's %y, %m, %d and %s placeholders")
+        obs_path = str(absolute_path(args.aod_obs_path or default_observations)).rstrip("/") + "/"
+        start = args.start_date or date.fromisoformat(AOD_START_DATE)
+        if (start.month, start.day) == (2, 29) or start == date.min:
+            raise DeploymentError("The AOD smoke start date and its preceding day must fit the no-leap calendar")
+        if len(obs_path + observation_filename(template, start, 0)) > 256:
+            raise DeploymentError("The full AOD observation filename must fit in CAM's 256-character path")
+        aod = {"path": obs_path, "template": template, "start_date": start.isoformat(),
+               "aod_nudge_on": True, "aod_tropo_only": True}
+        assets = [CONFIG / "patches" / CAM_PATCH, *overlay_assets()]
+        fingerprint = hashlib.sha256("".join(digest(file) for file in assets).encode()).hexdigest()[:12]
+        source_name = f"{CESM_TAG}-sarb-{fingerprint}"
     return {
         "machine": machine, "site": site, "user": username, "hostname": hostname,
         "root": str(root), "conda": str(conda),
         "build_prefix": str(absolute_path(args.build_prefix or prefixes / "cesm3-build")),
         "tools_prefix": str(absolute_path(args.tools_prefix or prefixes / "cesm3-tools")),
-        "source": str(absolute_path(args.source or root / "source" / CESM_TAG)),
+        "source": str(absolute_path(args.source or root / "source" / source_name)),
         "yaml_cpp": str(absolute_path(args.yaml_cpp or root / "source/yaml-cpp")),
         "inputdata": str(absolute_path(args.inputdata or root / "inputdata")),
-        "build_jobs": args.build_jobs, "ranks": RANKS, "compset": COMPSET, "grid": GRID,
+        "build_jobs": args.build_jobs, "ranks": RANKS, "aod": aod,
+        "compset": AOD_COMPSET if aod else STOCK_COMPSET, "grid": AOD_GRID if aod else STOCK_GRID,
         "steps": STEPS, "cesm_tag": CESM_TAG, "cesm_commit": CESM_COMMIT,
     }
 
@@ -219,14 +258,18 @@ def git_modules(path, env):
     return modules.values()
 
 
-def scan_source(root, env, allow_clean_cam):
+def scan_source(root, env, allow_clean_cam, sarb_overlay=False):
     revisions, missing = {}, []
 
     def visit(path):
         name = path.relative_to(root).as_posix()
         revisions[name] = git_head(path, env)
         changes = git_dirty(path, env)
-        if changes or (name == "components/cam" and not allow_clean_cam):
+        # The SARB installer verifies all CAM edits against its pinned preimages
+        # and generated overlay. Other components use the standard checks here.
+        if (name != "components/cam" or not sarb_overlay) and (
+            changes or (name == "components/cam" and not allow_clean_cam)
+        ):
             allowed = sorted(f" M {filename}" for filename in CAM_POSTIMAGES)
             if name != "components/cam" or changes != allowed or not all(
                 git(path, "hash-object", filename, env=env).stdout.startswith(blob)
@@ -265,6 +308,7 @@ def scan_source(root, env, allow_clean_cam):
 
 def prepare_source(config, env, log):
     source = Path(config["source"])
+    sarb_overlay = bool(config.get("aod"))
     source.parent.mkdir(parents=True, exist_ok=True)
     with locked(source.parent / f".{source.name}.lock"):
         clone = ["git", "clone", "--progress", "--depth", "1", "--branch", CESM_TAG, CESM_URL, source]
@@ -274,27 +318,30 @@ def prepare_source(config, env, log):
             run(clone, env=env, log=log)
         if not (source / ".git").exists():
             raise DeploymentError(f"Expected a dedicated CESM checkout at {source}")
-        _, missing = scan_source(source, env, allow_clean_cam=True)
+        _, missing = scan_source(source, env, allow_clean_cam=True, sarb_overlay=sarb_overlay)
         update = [source / "bin/git-fleximod", "update"]
         if missing:
             progress(f"Initializing {len(missing)} missing CESM external repositories")
             run(update, cwd=source, env=env, log=log)
-            _, missing = scan_source(source, env, allow_clean_cam=True)
+            _, missing = scan_source(source, env, allow_clean_cam=True, sarb_overlay=sarb_overlay)
             if missing:
                 raise DeploymentError(f"CESM required externals still missing: {', '.join(missing)}")
         else:
             report_command(update, cwd=source, skip_reason="required CESM externals already initialized and pinned")
         cam = source / "components/cam"
-        patched = bool(git_dirty(cam, env))
         patch = CONFIG / "patches" / CAM_PATCH
-        for options in (["--check"], []):
-            command = ["git", "-C", cam, "apply", "--unidiff-zero", *options, patch]
-            if patched:
-                report_command(command, skip_reason="CAM compatibility patch already applied and verified")
-            else:
-                run(command, env=env, log=log)
-        revisions, _ = scan_source(source, env, allow_clean_cam=False)
-        progress(f"Verified CESM {CESM_TAG}, {len(revisions) - 1} external revisions, and the CAM compatibility patch")
+        if sarb_overlay:
+            prepare_cam_overlay(cam, patch, env)
+        else:
+            patched = bool(git_dirty(cam, env))
+            for options in (["--check"], []):
+                command = ["git", "-C", cam, "apply", "--unidiff-zero", *options, patch]
+                if patched:
+                    report_command(command, skip_reason="CAM compatibility patch already applied and verified")
+                else:
+                    run(command, env=env, log=log)
+        revisions, _ = scan_source(source, env, allow_clean_cam=False, sarb_overlay=sarb_overlay)
+        progress(f"Verified CESM {CESM_TAG}, {len(revisions) - 1} external revisions, and the staged CAM sources")
 
     yaml_cpp = Path(config["yaml_cpp"])
     yaml_cpp.parent.mkdir(parents=True, exist_ok=True)
@@ -327,6 +374,8 @@ def prepare_source(config, env, log):
 def deployment_key(config, revisions, packages, checksums):
     files = [*SCRIPTS.glob("*.py"), *CONFIG.glob("*.in"), CONFIG / "mpi_io_probe.c",
              CONFIG / "patches" / CAM_PATCH]
+    if config.get("aod"):
+        files.extend(overlay_assets())
     # CIME layers any user macros over repo-local macros. Include the files in
     # provenance so a change causes a separate build.
     cime_home = Path.home() / ".cime"
@@ -374,7 +423,7 @@ def write_configuration(config):
     launcher.chmod(0o755)
     runtime = work / "runtime"
     runtime.mkdir(exist_ok=True)
-    for file in ("deploy_cesm3.py", "cesm3_batch.py", "cesm3_inputs.py", "cesm3_output.py"):
+    for file in ("deploy_cesm3.py", "cesm3_batch.py", "cesm3_cam.py", "cesm3_inputs.py", "cesm3_output.py"):
         shutil.copy2(SCRIPTS / file, runtime / file)
 
 
@@ -386,24 +435,47 @@ def case_value(config, name, env):
     return case_cmd(config, "./xmlquery", name, "--value", env=env, capture=True).stdout.strip()
 
 
+def managed_namelists(config):
+    aod = config.get("aod")
+    if not aod:
+        return NAMELISTS
+    fields = ", ".join(f"'{name}'" for name in ("PS", *AOD_FIELDS))
+    initial = Path(config["inputdata"]) / AOD_INITIAL_FILE
+    return {**NAMELISTS, "user_nl_cam": (
+        f"ncdata = '{initial}'\n"
+        "aod_nudge_on = .true.\naod_tropo_only = .true.\naod_diag_on = .true.\n"
+        f"aod_obs_path = '{aod['path']}'\naod_obs_template = '{aod['template']}'\n"
+        f"aod_times_per_day = {AOD_TIMES_PER_DAY}\niradsw = -1\n"
+        f"empty_htapes = .true.\navgflag_pertape = 'I'\nnhtfrq = 1\nmfilt = {STEPS}\nfincl1 = {fields}\n"
+    )}
+
+
 def prepare_case(config, env, log):
     work = Path(config["directory"])
     case = work / "case"
     configured = work / "case-ready.json"
     source = Path(config["source"])
-    create = [source / "cime/scripts/create_newcase", "--case", case, "--compset", COMPSET, "--res", GRID,
+    aod = config.get("aod")
+    namelists = managed_namelists(config)
+    create = [source / "cime/scripts/create_newcase", "--case", case, "--compset", config["compset"],
+              "--res", config["grid"],
               "--machine", f"sarb-{config['machine']}", "--compiler", "gnu", "--mpilib", "openmpi",
               "--extra-machines-dir", work / "machine", "--pecount", RANKS,
               "--handle-preexisting-dirs", "u", "--run-unsupported"]
     change = ("./xmlchange", f"EXEROOT={work / 'bld'},RUNDIR={work / 'preview'},"
               f"NTASKS={RANKS},NTHRDS=1,STOP_OPTION=nsteps,STOP_N={STEPS},"
               "RUN_TYPE=startup,CONTINUE_RUN=FALSE,GET_REFCASE=FALSE,REST_OPTION=never,RESUBMIT=0,DOUT_S=FALSE")
+    changes = [change]
+    if aod:
+        changes.append(("./xmlchange", f"RUN_STARTDATE={aod['start_date']},START_TOD=0,CALENDAR=NO_LEAP,"
+                        f"ATM_NCPL={AOD_COUPLING_STEPS_PER_DAY},NCPL_BASE_PERIOD=day"))
+        changes.append(("./xmlchange", f"CAM_CONFIG_OPTS={AOD_CAM_OPTIONS}"))
     setup = ("./case.setup",)
     preview = ("./preview_namelists",)
     if configured.exists():
         reason = "CIME case setup and namelist generation already recorded"
         report_command(create, cwd=work, skip_reason=reason)
-        for command in (change, setup, preview):
+        for command in (*changes, setup, preview):
             report_command(command, cwd=case, skip_reason=reason)
     else:
         if case.exists():
@@ -412,15 +484,21 @@ def prepare_case(config, env, log):
             case.rename(preserved)
             progress(f"Preserved the incomplete CIME case at {preserved}")
         run(create, cwd=work, env=env, log=log)
-        case_cmd(config, *change, env=env, log=log)
+        for command in changes:
+            case_cmd(config, *command, env=env, log=log)
         case_cmd(config, *setup, env=env, log=log)
-        for name, value in NAMELISTS.items():
+        for name, value in namelists.items():
             (case / name).write_text(value)
         case_cmd(config, *preview, env=env, log=log)
-        atomic_json(configured, {"configured": timestamp()})
-    for name, value in NAMELISTS.items():
+    for name, value in namelists.items():
         if (case / name).read_text() != value:
             raise DeploymentError(f"Managed smoke namelist changed: {case / name}")
+    if aod:
+        atm_in = case / "CaseDocs/atm_in"
+        generated = atm_in.read_text()
+        for name in ("aod_nudge_on", "aod_tropo_only"):
+            if not re.search(rf"(?im)^\s*{name}\s*=\s*\.true\.\s*$", generated):
+                raise DeploymentError(f"Expected {name} = .true. in {atm_in}")
     progress(f"Verified managed smoke namelists in {case}")
 
     # A list can contain CIME XML variables. Resolve those through the case rather
@@ -435,7 +513,10 @@ def prepare_case(config, env, log):
             return variables[name]
         return re.sub(r"\$\{(\w+)\}|\$(\w+)", variable, text)
 
-    return stock_inventory(case, resolve)
+    inputs = stock_inventory(case, resolve)
+    if not configured.exists():
+        atomic_json(configured, {"configured": timestamp()})
+    return inputs
 
 
 def build_case(config, env, log):
@@ -564,10 +645,16 @@ def submit(config, retry):
     number = int(prior.name) + 1 if prior else 1
     if number > 999:
         raise DeploymentError("No smoke attempt numbers remain for this deployment")
+    files = read_json(work / "inputs.json")
+    if not isinstance(files, dict):
+        raise DeploymentError(f"Missing verified input inventory at {work / 'inputs.json'}")
+    if config.get("aod"):
+        ncdump = Path(config["build_prefix"]) / "bin/ncdump"
+        files.update(verify_aod_observations(config["aod"], config["steps"], ncdump, tool_environment(config)))
     attempt = work / "attempts" / f"{number:03d}"
     attempt.mkdir(parents=True, exist_ok=True)
     job_name = f"c7{config['key'][:10]}{number:03d}"
-    shutil.copy2(work / "inputs.json", attempt / "inputs.json")
+    atomic_json(attempt / "inputs.json", files)
     task = [Path(config["build_prefix"]) / "bin/python", work / "runtime/deploy_cesm3.py", "_worker", attempt]
     (attempt / "job.sh").write_text('#!/bin/bash\nset -e\nexec >> ' + shlex.quote(str(attempt / "worker.log"))
                                     + ' 2>&1\nexec ' + shlex.join(map(str, task)) + '\n')
@@ -614,7 +701,9 @@ def worker(attempt):
         case_cmd(config, "./xmlchange", f"RUNDIR={run_dir}", env=env)
         offset = len((work / "case/CaseStatus").read_text())
         case_cmd(config, "./case.submit", "--no-batch", env=env)
-        result["history"] = verify_output(work / "case", run_dir, Path(config["build_prefix"]) / "bin/ncdump", env, offset)
+        aod_fields = AOD_FIELDS if config.get("aod") else ()
+        result["history"] = verify_output(work / "case", run_dir, Path(config["build_prefix"]) / "bin/ncdump", env,
+                                          offset, aod_fields=aod_fields)
         result["state"] = "passed"
         progress(f"Verified smoke run and {len(result['history'])} CAM history files in {run_dir}")
     except (DeploymentError, OSError, subprocess.CalledProcessError) as error:
@@ -629,6 +718,10 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("plan", "prepare", "build", "submit", "status"))
     parser.add_argument("--machine", choices=("ami", "k4"), help="Override hostname detection")
+    parser.add_argument("--stock-smoke", action="store_true", help="Select the stock CAM7 ne3pg3 smoke case")
+    parser.add_argument("--aod-obs-path", type=Path, help="Root directory for f09 MODIS or VIIRS observations")
+    parser.add_argument("--aod-obs-template", help="Relative CAM AOD observation filename template")
+    parser.add_argument("--start-date", type=date.fromisoformat, help=f"AOD smoke start date (YYYY-MM-DD, default {AOD_START_DATE})")
     parser.add_argument("--root", type=Path, help="Deployment and output directory")
     parser.add_argument("--inputdata", type=Path, help="Persistent CESM DIN_LOC_ROOT directory")
     parser.add_argument("--source", type=Path, help="Dedicated beta08 CESM checkout")
@@ -648,6 +741,8 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.build_jobs < 1:
         parser.error("--build-jobs must be positive")
+    if args.stock_smoke and (args.aod_obs_path or args.aod_obs_template or args.start_date):
+        parser.error("AOD observation and start-date options require the f09 AOD case")
     if args.deployment and (args.action != "status" or not re.fullmatch(r"[0-9a-f]{16}", args.deployment)):
         parser.error("--deployment expects a 16-digit deployment key and the status action")
     if args.retry and args.action != "submit":
