@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+
+<namelist_defaults>
+
+<!-- AOD nudging defaults -->
+<aod_nudge_on>.false.</aod_nudge_on>
+<aod_tropo_only>.false.</aod_tropo_only>
+<aod_obs_template>MODIS_VIIRS_AOD_3hr_f09.%y%m%d.%s.nc</aod_obs_template>
+<aod_beg_ymd>101</aod_beg_ymd>
+<aod_end_ymd>99991231</aod_end_ymd>
+<aod_times_per_day>8</aod_times_per_day>
+<aod_ratio_min>0.1</aod_ratio_min>
+<aod_ratio_max>10.0</aod_ratio_max>
+<aod_eps>0.01</aod_eps>
+<aod_aci_on>.false.</aod_aci_on>
+<aod_diag_on>.true.</aod_diag_on>
+
+<!-- SP3 aerosol optics diagnostic defaults -->
+<aod_optics_on>.false.</aod_optics_on>
+<aod_optics_interval_hours>3</aod_optics_interval_hours>
+<aod_optics_outdir></aod_optics_outdir>
+<aod_optics_template>AER_MAM4_{band}.%y%m%d.%s.nc</aod_optics_template>
+<aod_optics_band_file></aod_optics_band_file>
+<aod_optics_lw_table></aod_optics_lw_table>
+<aod_optics_method>remap</aod_optics_method>
+<aod_optics_lut_file></aod_optics_lut_file>
+
+</namelist_defaults>

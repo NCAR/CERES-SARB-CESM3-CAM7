@@ -1,0 +1,109 @@
+<?xml version="1.0"?>
+
+<namelist_definition>
+
+<!-- AOD Nudging Parameters (&aod_nudging_nl) -->
+
+<entry id="aod_nudge_on" type="logical" category="aod_nudging"
+       group="aod_nudging_nl" valid_values="" >
+       Toggle AOD nudging ON/OFF. When TRUE, model aerosol mass and number are
+       hard-overwritten before radiation so column AOD@550nm matches the obs file.
+       Default: FALSE
+</entry>
+<entry id="aod_tropo_only" type="logical" category="aod_nudging"
+       group="aod_nudging_nl" valid_values="" >
+       Restrict aerosol mass, number, and optical-cache scaling to model levels
+       strictly below CAM's diagnosed tropopause level. Leave the diagnosed level
+       and all levels above it unchanged. Fit the observed column AOD after
+       subtracting the fixed excluded AOD; apply aod_eps to eligible AOD.
+       Default: FALSE (whole-column scaling).
+</entry>
+<entry id="aod_obs_path" type="char*256" category="aod_nudging"
+       group="aod_nudging_nl" valid_values="" >
+       Directory containing the gridded observations. Include the trailing slash.
+       Omit input_pathname="abs" so build-namelist preserves the case-supplied
+       path without DIN_LOC_ROOT validation.
+       Default: none
+</entry>
+<entry id="aod_obs_template" type="char*256" category="aod_nudging"
+       group="aod_nudging_nl" valid_values="" >
+       Obs filename template with %y,%m,%d,%s substitutions
+       (e.g. MODIS_VIIRS_AOD_3hr_f09.%y%m%d.%s.nc).
+       Default: MODIS_VIIRS_AOD_3hr_f09.%y%m%d.%s.nc
+</entry>
+<entry id="aod_beg_ymd" type="integer" category="aod_nudging"
+       group="aod_nudging_nl" valid_values="" >
+       Start date (YYYYMMDD) of the nudging window. Default: 101 (year 0000-01-01).
+</entry>
+<entry id="aod_end_ymd" type="integer" category="aod_nudging"
+       group="aod_nudging_nl" valid_values="" >
+       End date (YYYYMMDD) of the nudging window. Default: 99991231.
+</entry>
+<entry id="aod_times_per_day" type="integer" category="aod_nudging"
+       group="aod_nudging_nl" valid_values="" >
+       Number of obs windows per day (3-hourly = 8). Default: 8.
+</entry>
+<entry id="aod_ratio_min" type="real" category="aod_nudging"
+       group="aod_nudging_nl" valid_values="" >
+       Lower clamp on the obs/model ratio. Default: 0.1
+</entry>
+<entry id="aod_ratio_max" type="real" category="aod_nudging"
+       group="aod_nudging_nl" valid_values="" >
+       Upper clamp on the obs/model ratio. Default: 10.0
+</entry>
+<entry id="aod_eps" type="real" category="aod_nudging"
+       group="aod_nudging_nl" valid_values="" >
+       Skip nudging where model AOD &lt; aod_eps (avoids blow-ups). Default: 0.01
+</entry>
+<entry id="aod_aci_on" type="logical" category="aod_nudging"
+       group="aod_nudging_nl" valid_values="" >
+       Reserved aerosol-cloud-interaction hook. Default: FALSE (direct effect only).
+</entry>
+<entry id="aod_diag_on" type="logical" category="aod_nudging"
+       group="aod_nudging_nl" valid_values="" >
+       Emit AODNDG_* history diagnostics. Default: TRUE.
+</entry>
+
+<!-- SP3 aerosol optics diagnostic (&aod_optics_nl) -->
+
+<entry id="aod_optics_on" type="logical" category="aod_optics"
+       group="aod_optics_nl" valid_values="" >
+       Toggle SP3 per-band aerosol optics output ON/OFF. Default: FALSE.
+</entry>
+<entry id="aod_optics_interval_hours" type="integer" category="aod_optics"
+       group="aod_optics_nl" valid_values="" >
+       Output interval in hours. Default: 3.
+</entry>
+<entry id="aod_optics_outdir" type="char*256" category="aod_optics"
+       group="aod_optics_nl" valid_values="" >
+       Directory where SP3 per-band MAM-LFL-format NetCDF files are written.
+       This is a run output path, not an input-data path.
+</entry>
+<entry id="aod_optics_template" type="char*256" category="aod_optics"
+       group="aod_optics_nl" valid_values="" >
+       Output filename template. Token {band} is replaced with SW01...LW12;
+       %y, %m, %d, and %s follow CAM filename substitution.
+</entry>
+<entry id="aod_optics_band_file" type="char*256" category="aod_optics"
+       group="aod_optics_nl" valid_values="" >
+       Empty uses built-in hard-coded SARB/LFL edges.
+       Non-empty overrides the built-in edges with a NetCDF file containing
+       LFL_SW_bands and LFL_LW_bands wavelength edges.
+</entry>
+<entry id="aod_optics_lw_table" type="char*256" category="aod_optics"
+       group="aod_optics_nl" valid_values="" >
+       NetCDF file containing omega_lw(lw_band,bin) and g_lw(lw_band,bin).
+       Empty uses omega=0 and reproduces absorption-only CAM LW aerosol optics.
+</entry>
+<entry id="aod_optics_method" type="char*16" category="aod_optics"
+       group="aod_optics_nl" valid_values="remap,lut" >
+       SP3 evaluation method. remap preserves the v1 CAM-band remap path;
+       lut evaluates the LFL-native aerosol optics table.
+</entry>
+<entry id="aod_optics_lut_file" type="char*256" category="aod_optics"
+       group="aod_optics_nl" valid_values="" >
+       NetCDF file containing the LFL-native SP3 aerosol optics LUT. Required
+       when aod_optics_method='lut'.
+</entry>
+
+</namelist_definition>
