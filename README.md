@@ -273,17 +273,30 @@ follows `aod_optics_interval_hours`. Use accessible absolute data/output paths
 on the runtime filesystem; keep the optics output path free of spaces because
 the driver creates it with a shell command.
 
-To save the nudging diagnostics, append these fields to the recipient's chosen
-CAM history `fincl` list, preserving their existing selections and tape timing:
+CAM7 registers the `AODNDG_*` fields when both `aod_nudge_on` and `aod_diag_on`
+are `.true.`. In the nudged case, append the fields to the chosen CAM history
+`fincl` list, preserving the existing selections and tape timing. On the first
+tape, `fincl1` can include all five diagnostics alongside `AODVISdn`.
 
-```text
-AODNDG_OBS, AODNDG_MODEL_PRE, AODNDG_MODEL_POST, AODNDG_RATIO, AODNDG_MASK
+```fortran
+fincl1 = 'AODVISdn', 'AODNDG_OBS', 'AODNDG_MODEL_PRE', 'AODNDG_MODEL_POST', 'AODNDG_RATIO', 'AODNDG_MASK'
 ```
+
+Omit the `AODNDG_*` fields from the `fincl` lists in a control case with
+`aod_nudge_on = .false.`.
+
+If startup reports `FLDLST: ... not found` for these fields, check the failed
+run's `atm_in` for `cam_physpkg = 'cam7'` and both switches set to `.true.` in
+`&aod_nudging_nl`. The atmosphere log prints `AODNUDGE: ON` after reading the
+settings and `AODNUDGE: init complete` at the end of initialization. If the
+settings are correct and either message is missing, verify that the executable
+was built with the patched `runtime_opts.F90` and CAM7 `physpkg.F90`. Check for
+case overrides in `SourceMods/src.cam` before rebuilding.
 
 `MODEL_PRE` is the cycling model first guess immediately before the update,
 `MODEL_POST` is the analyzed AOD, and their difference is the analysis increment.
-Inspect the ratio and mask together: a valid observation does not guarantee a
-change when the low-model-AOD guard is active.
+Use `AODNDG_MASK = 1` to select columns eligible for the update and
+`AODNDG_RATIO` to see the scaling applied to those columns.
 
 ## Tropospheric-only scaling
 
@@ -313,7 +326,7 @@ default into CAM's namelist XML, and add its `add_default` line from
 The other integration patches are unchanged; do not reapply patches that are
 already installed. Then regenerate the case namelists and rebuild.
 
-With `aod_diag_on = .true.`, these additional fields can be appended to an
+With nudging and its diagnostics enabled, append these additional fields to an
 instantaneous history tape in either mode:
 
 ```text
